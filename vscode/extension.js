@@ -87,17 +87,29 @@ function render(cfg, state, status, up, now = Date.now()) {
   const cost = (status && status.cost) || null;
   const terms = poolLabels.filter((l) => st(l).consentUntil > now);
 
-  // --- the bar itself: short enough to be read without hunting for it ---
-  const cells = [`gw${current ? '→' : ' '}${current || poolLabels.join('/')}`];
-  if (current) {
-    const s = st(current);
+  // --- the bar itself: EVERY account, always. The whole point of the gateway is that the pool, not
+  // one account, decides whether a chat can run; a bar that names only the serving account makes you
+  // hover to learn what the other two could do. `▸` = serving now, `⛔<clock>` = blocked until then,
+  // `⚠terms` = needs a human to sign in and accept the terms (waiting never fixes it), `off` = disabled.
+  // Usage is shown for every usable account, because "how much is left on C" is the question the
+  // gateway is supposed to answer without a command. Blocked accounts show the reopen time instead:
+  // their utilisation is not the interesting number. `open` and the separate terms cell are gone -
+  // once all accounts are on the bar they just repeat the earliest ⛔ cell.
+  const cellFor = (l) => {
+    const s = st(l);
     const b = blockedUntil(s, now);
-    cells.push(b > now ? `blocked ${(clock(b))}` : `${pct(s.u5h, s.r5h, now)}/${pct(s.u7d, s.r7d, now)}`);
-  }
+    const mark = l === current ? '▸' : '';
+    if (s.consentUntil > now) return `${mark}${l} ⚠terms`;
+    if (b > now) return `${mark}${l} ⛔${clock(b)}`;
+    return `${mark}${l} ${pct(s.u5h, s.r5h, now)}/${pct(s.u7d, s.r7d, now)}`;
+  };
+  const ordered = current ? [current, ...poolLabels.filter((l) => l !== current)] : poolLabels;
+  const cells = ordered.map(cellFor);
+  const disabled = cfg.accounts.filter((a) => a.enabled === false).map((a) => `${a.label} off`);
+  if (disabled.length) cells.push(disabled.join(' '));
+  if (!cells.length) cells.push('none enabled');
   if (cost && cost.todayUsd) cells.push(`≈${money(cost.todayUsd)} api`);
-  if (open) cells.push(`opens ${clock(open.readyAt)}`);
-  if (terms.length) cells.push(`⚠ ${terms.join(',')} terms`);
-  const text = `$(pulse) ${cells.join(' · ')}`;
+  const text = `$(pulse) gw: ${cells.join(' · ')}`;
 
   // --- the hover: the full picture, including the money ---
   const rows = (current ? [current, ...poolLabels.filter((l) => l !== current)] : poolLabels).map((l) => {

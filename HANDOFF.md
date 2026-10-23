@@ -16,7 +16,9 @@ other. The rules are cheap; follow them.
    every Claude chat on the machine is answered by that fake. If `.probe/hold-config.json` exists,
    somebody's probe is live — do not touch `upstream`, and do not delete that snapshot.
 5. Before and after any change: `node src/test_selection.mjs && node src/test_sticky.mjs &&
-   node src/test_quota_surface.mjs` (30 checks in the last one). Commit small.
+   node src/test_quota_surface.mjs` (38 checks in the last one) `&& node src/test_statusbar.mjs`
+   (16 checks; it stubs `vscode` and calls the extension's pure `render()` — run it if you touch
+   `vscode/extension.js`). Commit small.
 6. `.probe/` is gitignored scratch: stand-in control/log, throwaway launchers, watcher output. Safe
    to read, safe to delete (except while someone's probe is live).
 
@@ -75,6 +77,11 @@ node src/watch_autoresume.mjs --reset <epochSec>  # record which waiting chats g
 node src/probe_long_hold.mjs --selftest          # 20s, plumbing only, no live anything
 node src/probe_long_hold.mjs --window 240        # the REAL panel binary, throwaway gateway, zero quota
 node src/probe_long_hold.mjs --window 700        # real scale; nothing live is touched, ~13 min
+node src/test_statusbar.mjs                      # what the VS Code bar renders, from fixture state
+node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o.call(M,r,...a);
+  const e=require("./vscode/extension.js"),f=require("fs"),p=require("path"),D=process.env.LOCALAPPDATA+"/claude-gw",
+  j=n=>JSON.parse(f.readFileSync(p.join(D,n),"utf8"));console.log(e._render(j("config.json"),j("accounts_state.json"),j("status.json"),true).text)'
+                                                 # the bar, as YOUR live state would render it right now
 ```
 
 ## Open work
@@ -164,6 +171,20 @@ node src/probe_long_hold.mjs --window 700        # real scale; nothing live is t
   schedules `open-alert` in the log and pops "B is back (HH:MM) - type continue" at the epoch the client was
   given. Tests set `CLAUDE_GW_NO_NOTIFY=1` (test_quota_surface was missing it and would have popped boxes
   during the refusal cases). 31 checks.
+- **04:10 — status bar now shows the WHOLE POOL, not just the serving account.** Claiming
+  `vscode/extension.js`, `vscode/package.json` (0.2.0 → **0.2.1**), `src/test_statusbar.mjs` (new).
+  The user could not see B and C without hovering: the bar drew one cell (`gw→D · 28%/25% · opens 4:00`)
+  and put the other two accounts in the hover table only. Now: one cell per account, serving one first,
+  `▸` = serving, `⛔HH:MM` = blocked until then, `⚠terms` = needs a human to sign in and accept terms,
+  `off` = disabled, and usage for every usable account. Your live bar renders
+  `gw: ▸D 28%/25% · B ?/68% · C ⛔04:00 AM` (47 chars). The separate `opens` cell is gone — once every
+  account is visible it just repeats the earliest `⛔`. No gateway restart, no config change.
+  **Installed 0.2.1 via `code --install-extension --force`; a Reload Window is needed to pick it up.**
+  ⚠ **Collides with the linux-port claim (10-23 00:40) on `vscode/`**: my change is inside `render()`
+  only, theirs is the `DIR` line + `package.json` version — orthogonal, but the version will conflict
+  on merge (I took 0.2.1, they took 0.3.0). Whoever merges second should keep the higher number.
+  16 new checks hold the rule (every account on the bar, blocked says WHEN not a %, terms says terms,
+  disabled still listed, empty/down pools not misleading, three accounts stay under 70 chars).
 - **21:15 — changed the LIVE config: `holdStreamMaxMs` 5.5 h → 600000 (10 min), and the code default
   6 h → 10 min. No gateway restart needed (config is hot-reloaded per request).** Reason: the overnight
   log, three real chats, five aborts at 910.9–911.6 s, then a real 429 on retry and **nothing after
@@ -257,3 +278,4 @@ same trap applies to them.
 | `src/probe_upstream.mjs`, `src/probe_long_hold.mjs` | pi session | 19:40 | released — committed; harness is zero-quota and never touches live config |
 | `src/preflight.mjs` (new), `src/add.mjs`, live `config.json` (D disabled) | pi session (second window) | 12:25 | released — committed; `cla-gw check` added, 36 checks green, D disabled not deleted |
 | `src/vault.mjs`, `src/notify.mjs`, `src/activate.mjs`, `src/cli.mjs`, `src/add.mjs`, `vscode/` (Linux port: platform branches only, Windows paths unchanged) | Claude (linux-port session, worktree `../claude-gw-linux`) | 10-23 00:40 | CLAIMED |
+| `vscode/extension.js` (`render()` bar only), `vscode/package.json` (0.2.1), `src/test_statusbar.mjs` (new), `HANDOFF.md` | pi session (this board's author) | 10-23 04:05 | released — committed; overlaps the linux-port `vscode/` claim at the `DIR`/version lines only |
