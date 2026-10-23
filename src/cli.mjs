@@ -16,6 +16,7 @@ import { addAccount } from './add.mjs';
 import { vaultLs, vaultRm } from './vault.mjs';
 import { activate, deactivate, doctor, runWithoutGateway } from './activate.mjs';
 import { preflightAccount } from './preflight.mjs';
+import { auditRouting } from './audit_routing.mjs';
 import { priceFor, familyOf, PRICES, PRICES_AS_OF, ratesInPlay, WEB_SEARCH_USD_PER_REQUEST, classifyCostRows } from './config.mjs';
 
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
@@ -348,6 +349,30 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       return;
     }
 
+
+    case 'audit': {
+      // "Is the account switcher still doing what the rules say?" - answered against real traffic, not
+      // fixtures. Run it after any change to routing, and before trusting a quiet week.
+      if (argv[1] !== 'routing') { console.log('usage: cla-gw audit routing [--hours N]'); return; }
+      const hi = argv.indexOf('--hours');
+      const hours = hi > 0 ? (Number(argv[hi + 1]) || 24) : 24;
+      const a = auditRouting({ hours });
+      if (a.error) { console.log(a.error); return; }
+      console.log(`routing audit: ${a.audited} routed requests over the last ${hours} h`
+        + ` (${a.skipped} synthetic/test requests skipped, ${a.partialPicture} written before the quota snapshot was logged)`);
+      console.log('  why each request went where it did:');
+      for (const [k, v] of Object.entries(a.counts).sort((x, y) => y[1] - x[1])) console.log(`    ${k.padEnd(38)} ${v}`);
+      console.log(`\n  permanent switches: ${a.switches}   detours: ${a.detours}`);
+      if (a.problems.length) {
+        console.log(`\n  PROBLEMS (${a.problems.length}):`);
+        for (const p of a.problems.slice(0, 20)) console.log(`    - ${p}`);
+        process.exitCode = 1;
+      } else {
+        console.log('\n  no rule violations: never a blocked account while one was free, stickiness held,');
+        console.log('  detours did not move the sticky account, and no shim ever lengthened a wait.');
+      }
+      return;
+    }
 
     case 'add': {
       const label = argv[1];

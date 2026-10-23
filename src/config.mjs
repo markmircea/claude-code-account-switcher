@@ -247,8 +247,9 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
     return Math.max(s.u5h ?? 0, s.u7d ?? 0);
   };
 
-  if (cfg.active) {
-    const pinned = enabled.find((a) => a.label === cfg.active);
+  const pinnedLabel = cfg.active || null;
+  if (pinnedLabel) {
+    const pinned = enabled.find((a) => a.label === pinnedLabel);
     if (pinned) {
       const av = availOf(pinned);
       if (av.blocked.length) {
@@ -264,8 +265,10 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
       }
       return { account: pinned, reason: 'pinned' };
     }
-    return { account: enabled[0], reason: 'pin-unavailable',
-             warning: `pinned account "${cfg.active}" is disabled/unknown; using "${enabled[0].label}"` };
+    // The pin names a disabled or unknown account. This used to return `enabled[0]` — a label chosen by
+    // config ORDER, which ignored every parked window, ignored stickiness (throwing away that account's
+    // prompt cache) and could spend a request on an account already known to be limited. A dead pin is not
+    // an instruction to pick blindly: fall through to the same pool rules an unpinned request gets.
   }
 
   const free = enabled.filter((a) => !availOf(a).blocked.length);
@@ -273,9 +276,10 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
     // Everything is restricted: hand back whoever reactivates SOONEST (your rule), and say when.
     const soonest = enabled.slice().sort((x, y) => availOf(x).readyAt - availOf(y).readyAt)[0];
     const av = availOf(soonest);
+    const why = `all accounts restricted; ${soonest.label} reactivates soonest ` +
+      `(${av.blocked.map((b) => b.win).join('+')} clears ${new Date(av.readyAt).toLocaleString()})`;
     return { account: soonest, reason: 'all-restricted-soonest-reactivation', blocked: av.blocked,
-             warning: `all accounts restricted; ${soonest.label} reactivates soonest ` +
-                      `(${av.blocked.map((b) => b.win).join('+')} clears ${new Date(av.readyAt).toLocaleString()})` };
+             warning: pinnedLabel ? `pinned account "${pinnedLabel}" is disabled or unknown; ` + why : why };
   }
 
   // Sticky: stay on the account in use until a full 5h or weekly window blocks it. Usage alone never
@@ -285,7 +289,13 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
   const current = pool(cfg).filter((a) => state[a.label]?.activeAt)
     .sort((x, y) => state[y.label].activeAt - state[x.label].activeAt)[0] || null;
   const gated = (a) => !!(model && modelGateOf(state[a.label], model, now));
-  if (current && free.includes(current) && !gated(current)) return { account: current, reason: 'sticky' };
+  if (current && free.includes(current) && !gated(current)) {
+    if (pinnedLabel) {
+      return { account: current, reason: 'pin-unavailable',
+               warning: `pinned account "${pinnedLabel}" is disabled or unknown; staying on "${current.label}" (sticky)` };
+    }
+    return { account: current, reason: 'sticky' };
+  }
 
   // Moving off it. Only a full window makes that permanent; a model gate, a headerless blip or a
   // transport failure is a one-request detour that leaves `current` where it is.
@@ -298,7 +308,11 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
   // Least used first, so the next forced switch is as far away as possible.
   const ranked = base.slice().sort((x, y) =>
     pressure(x) - pressure(y) || ((state[x.label]?.requests || 0) - (state[y.label]?.requests || 0)));
-  const out = { account: ranked[0], reason };
+  const out = { account: ranked[0], reason: pinnedLabel ? 'pin-unavailable' : reason };
+  if (pinnedLabel) {
+    out.warning = `pinned account "${pinnedLabel}" is disabled or unknown; the pool rule chose `
+      + `"${ranked[0].label}" (${out.reason})`;
+  }
   if (!candidates.length && model) {
     out.warning = `every account is gated for ${model} right now; trying ${ranked[0].label} anyway`;
   }

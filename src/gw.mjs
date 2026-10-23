@@ -233,6 +233,27 @@ function observeQuota(acct, hdrs, status, model = null, primary = true) {
 const sessions = new Map();
 const MAX_SESSIONS = 60;
 
+// Chats the gateway is currently HOLDING open against a quota window (the long hold). The client already
+// learns about it - the response carries `x-gw-held: <ms>` - but the VS Code extension reads files, not
+// response headers, so it cannot see that a chat is parked. A turn that has said nothing for 14 minutes
+// is precisely the thing the status bar should be explaining, so the same fact is published here.
+const holds = new Map(); // sessionId -> { since, reopenAt, via, model, sessionId }
+
+function holdsPayload(now) {
+  // Prune by the reopen epoch: every exit path already deletes, but a leaked entry would haunt the bar
+  // for the rest of the process's life.
+  for (const [k, h] of holds) if (h.reopenAt + 5000 < now) holds.delete(k);
+  if (!holds.size) return { n: 0 };
+  const items = [...holds.values()];
+  return {
+    n: items.length,
+    reopenAt: Math.min(...items.map((h) => h.reopenAt)),
+    longestMs: Math.max(...items.map((h) => now - h.since)),
+    items: items.map((h) => ({ sessionId: h.sessionId, via: h.via, model: h.model,
+      heldMs: now - h.since, reopenAt: h.reopenAt })),
+  };
+}
+
 let lastStatusWrite = 0;
 function writeStatus(cfg, force = false) {
   const now = Date.now();
@@ -259,6 +280,7 @@ function writeStatus(cfg, force = false) {
         unpriced: stats.unpriced, unpricedTokens: stats.unpricedTokens,
         pricesAsOf: PRICES_AS_OF, rates: ratesInPlay(cfg, Object.keys(stats.costByModel)) },
       opening: poolReopening(cfg, accountState, now),
+      holds: holdsPayload(now),
       sessions: Array.from(sessions.entries()).slice(-25),
       accounts: accountState,
     }));
@@ -385,6 +407,8 @@ async function attemptWithPool({ cfg, req, body, url, model, sessionId, secretHd
 async function holdStreamed({ req, res, cfg, body, url, model, sessionId, t0, refused, refusedAccount, open }) {
   const secretHdr = (cfg.secretHeader || 'x-gw-secret').toLowerCase();
   const waitMs = Math.max(0, open.readyAt - Date.now());
+  const holdKey = sessionId || `anon-${Date.now()}`;
+  holds.set(holdKey, { since: Date.now(), reopenAt: open.readyAt, via: open.label, model, sessionId });
   const out = { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', 'x-gw-held': String(waitMs) };
   // Pass the refusal's quota headers through, pool-corrected, so the client's own countdown stays
   // honest while the turn is still in flight.
@@ -437,6 +461,7 @@ async function holdStreamed({ req, res, cfg, body, url, model, sessionId, t0, re
       totalMs: Date.now() - t0 });
   } finally {
     clearInterval(pings);
+    holds.delete(holdKey); // resumed, refused, or abandoned: either way the chat is no longer parked
   }
 }
 
@@ -740,9 +765,18 @@ async function handle(req, res) {
     model,
     ttfbMs: ttfb, totalMs: ttfb, requestId: up.headers.get('request-id') || null,
     org: accountState[sel.account.label]?.org || null,
+    // The quota picture as it stood BEFORE this request. Recorded on the request line on purpose: it is
+    // the only way `cla-gw audit routing` can tell whether the account this request went to was already
+    // known to be limited at that moment. s5h and the reset epochs were missing here once, which made the
+    // five_hour park unauditable - the audit could only guess, and guessed wrong 43 times.
+    u5h: accountState[sel.account.label]?.u5h ?? null,
+    s5h: accountState[sel.account.label]?.s5h || null,
+    r5h: accountState[sel.account.label]?.r5h ?? null,
     u7d: accountState[sel.account.label]?.u7d ?? null,
     s7d: accountState[sel.account.label]?.s7d || null,
+    r7d: accountState[sel.account.label]?.r7d ?? null,
     claim: accountState[sel.account.label]?.claim || null,
+    consentUntil: accountState[sel.account.label]?.consentUntil || null,
     blockedUntil: accountState[sel.account.label]?.blockedUntil || null,
   };
   if (sel.warning) rec.warning = sel.warning;

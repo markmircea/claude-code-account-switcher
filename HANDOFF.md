@@ -16,9 +16,9 @@ other. The rules are cheap; follow them.
    every Claude chat on the machine is answered by that fake. If `.probe/hold-config.json` exists,
    somebody's probe is live — do not touch `upstream`, and do not delete that snapshot.
 5. Before and after any change: `node src/test_selection.mjs && node src/test_sticky.mjs &&
-   node src/test_quota_surface.mjs` (38 checks in the last one) `&& node src/test_statusbar.mjs`
-   (16 checks; it stubs `vscode` and calls the extension's pure `render()` — run it if you touch
-   `vscode/extension.js`). Commit small.
+   node src/test_routing_rules.mjs && node src/test_quota_surface.mjs` (38 checks in the last one)
+   `&& node src/test_costing.mjs && node src/test_statusbar.mjs`, then **`cla-gw audit routing`** (it judges
+   real traffic, so it is the check that catches a change which unit tests cannot see). Commit small.
 6. `.probe/` is gitignored scratch: stand-in control/log, throwaway launchers, watcher output. Safe
    to read, safe to delete (except while someone's probe is live).
 
@@ -218,6 +218,28 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   Tests: selection/sticky/quota_surface(39)/costing(39)/statusbar(26) all green. `quota_surface`'s fake
   upstream now emits a **real-shaped** usage object and asserts `$0.119517` — the fixture that would have
   caught the original bug.
+- **10-23 08:55 — routing made provable, and one real hole fixed. ⚠ A GATEWAY RESTART IS COMING** (the
+  request record gains quota-snapshot fields, and records are written by `gw.mjs`). Quiet gap will be
+  confirmed first.
+  1. **Hole: `pin-unavailable` picked by config order.** When `cfg.active` named a disabled/unknown account,
+     `pickAccount` returned `enabled[0]` — ignoring every parked window, ignoring stickiness (throwing away
+     the prompt cache) and free to spend a request on an account already known limited. Historically 8 of 33
+     such picks ended in a 429. It now falls through to the normal pool rules and says so
+     (`pinned account "A" is disabled or unknown; staying on "C" (sticky)`).
+  2. **New: `node src/test_routing_rules.mjs`** (28 checks) — the routing CONTRACT as tests, not the
+     behaviours that were hard: sticky, pressure-never-moves-traffic, full-window switch, multi-window
+     `readyAt` = later epoch, terms wall ≠ quota, model gate = detour only, headerless 429 = blip and not a
+     switch, recovery when an epoch passes, all-limited → soonest, pins honoured, dead pin never parks work,
+     exclusions, disabled accounts, shim never lengthens a wait, the three 429 shapes, plus a **512-combination
+     invariant sweep** (never a blocked account while a free one exists, never a disabled one).
+  3. **New: `cla-gw audit routing [--hours N]`** — judges what the running gateway DID on real traffic.
+     First version reconstructed state from responses and produced **43 accusations**, all false, because a
+     block's reset epoch was never in the log and because a response's own record contains the block it just
+     discovered. Fixed both: every request line now carries the pre-request quota picture
+     (`u5h/s5h/r5h, u7d/s7d/r7d, claim, consentUntil, blockedUntil`) and a request is judged against the
+     picture from that account's previous request. Verdict over 1,934 real requests (last 48 h, 6 synthetic
+     skipped): **no rule violations**; 1,891 sticky, 19 window switches, 19 all-limited, 4 detours.
+     Add it to the after-change list alongside the test files.
 - **10-23 08:30 — cost totals now admit their blind spot. ⚠ A GATEWAY RESTART IS COMING** (the counter is
   in `gw.mjs`'s boot priming, which only runs at start). Reason: `cla-gw cost` printed "31 priced of 31
   costable" for the last day and looked fully covered, while the same window actually holds **1,171**

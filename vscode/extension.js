@@ -119,6 +119,11 @@ function render(cfg, state, status, up, now = Date.now()) {
     // `>=` when some streams were cut off before their final output count arrived: the total is a floor.
     cells.push(`${(cost.coverage && (cost.coverage.partial || cost.coverage.blind)) ? '≥' : '≈'}${money(cost.todayUsd)} api`);
   }
+  // A held chat is the one state where nothing is happening ON PURPOSE: the gateway is keeping a turn
+  // alive across a quota window (up to 10 min) so nothing has to be re-typed. Without a cell here that
+  // looks identical to a hang, from the user's seat.
+  const held = status && status.holds && status.holds.n ? status.holds : null;
+  if (held) cells.push(`⏳ ${held.n} held → ${clock(held.reopenAt)}`);
   const text = `$(pulse) gw: ${cells.join(' · ')}`;
 
   // --- the hover: the full picture, including the money ---
@@ -200,6 +205,13 @@ function render(cfg, state, status, up, now = Date.now()) {
   } else {
     lines.push('Cost: nothing priced yet. The gateway prices every response it serves AND says how many it',
       'did not — run `cla-gw cost` for the totals and the coverage.', '');
+  }
+  if (held) {
+    lines.push(`**${held.n} chat(s) are being held open by the gateway** — the turn is alive, not hung. It`,
+      `has waited ${Math.max(1, Math.round((held.longestMs || 0) / 60000))} min and the pool reopens at **${when(held.reopenAt)}`,
+      `(via ${(held.items || []).map((i) => i.via).filter(Boolean).join(', ') || 'the pool'})**. Type nothing: the`,
+      'answer arrives on the same stream. Past ~10 min the gateway gives up and hands the client a real',
+      '429 with the pool-corrected countdown, so the client arms its own wait instead.', '');
   }
   if (open) lines.push(`Pool reopens: **${open.label} at ${when(open.readyAt)}**. A chat that stopped at the limit needs one \`continue\` then; the gateway pops the same message when it happens.`, '');
   if (terms.length) lines.push(`**${terms.join(', ')} cannot serve at all** until someone signs into claude.ai as that address and accepts the updated Consumer Terms. Waiting does not fix it.`, '');

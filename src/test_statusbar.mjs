@@ -128,5 +128,18 @@ ok('a stream cut off mid-output also forces the floor marker', /≥\$3\.00 api/.
 const b3 = ext._render(cfg, state, { cost: { ...blindCost, coverage: { priced: 4, served: 4, partial: 0, blind: 0 } } }, true, NOW);
 ok('a fully covered day prints without the marker', /≈\$3\.00 api/.test(b3.text), b3.text);
 
+// A held chat must be distinguishable from a hang. The gateway parks a turn for up to 10 minutes to ride
+// out a quota window; from the user's seat that is identical to a freeze unless the bar says otherwise.
+const heldStatus = { cost: status.cost, holds: { n: 2, reopenAt: NOW + 6 * 60_000, longestMs: 4 * 60_000,
+  items: [{ sessionId: 's1', via: 'B', model: 'claude-opus-5-5', heldMs: 4 * 60_000, reopenAt: NOW + 6 * 60_000 },
+           { sessionId: 's2', via: 'B', model: 'claude-opus-5-5', heldMs: 2 * 60_000, reopenAt: NOW + 6 * 60_000 }] } };
+const h1 = ext._render(cfg, state, heldStatus, true, NOW);
+ok('held chats get a bar cell with the reopen time', /⏳ 2 held →/.test(h1.text), h1.text);
+ok('the hover says the turn is alive, not hung', /being held open by the gateway/.test(h1.tooltip)
+  && /the turn is alive, not hung/.test(h1.tooltip));
+ok('the hover names which account will serve them', /via B/.test(h1.tooltip));
+ok('no holds -> no cell', !/⏳/.test(ext._render(cfg, state, { cost: status.cost, holds: { n: 0 } }, true, NOW).text));
+ok('a gateway without the holds field still renders', !/⏳/.test(ext._render(cfg, state, { cost: status.cost }, true, NOW).text));
+
 console.log(fail ? `\n${fail} FAILED` : '\nstatus bar shows the whole pool');
 process.exit(fail ? 1 : 0);
