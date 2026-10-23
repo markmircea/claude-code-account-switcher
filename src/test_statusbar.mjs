@@ -44,7 +44,15 @@ const state = {
   // D: serving (newest activeAt), room left.
   D: { activeAt: NOW - 60_000, u5h: 0.28, s5h: 'allowed', r5h: NOW / 1000 + 2 * 3600, u7d: 0.25, s7d: 'allowed', r7d: NOW / 1000 + 5 * 24 * 3600 },
 };
-const status = { cost: { todayUsd: 1.234, totalUsd: 4.5, byAccount: { D: 4.5 }, byDay: {}, byModel: {} } };
+const status = {
+  cost: {
+    todayUsd: 1.234, totalUsd: 4.5, byDay: { "2026-10-23": 1.234 }, byAccount: { D: 4.5 },
+    byModel: { "claude-opus-5-5": { usd: 4.4, n: 40, in: 1200, out: 90, cw: 800, cr: 40000, search: 2 } },
+    coverage: { priced: 40, served: 41, partial: 1 },
+    unpriced: {}, pricesAsOf: "2026-10-23",
+    rates: [{ model: "claude-opus-5-5", in: 4, out: 20, w5: 5, w1h: 8, cr: 0.2 }],
+  },
+};
 
 const r = ext._render(cfg, state, status, true, NOW);
 const bar = r.text.replace('$(pulse) ', '');
@@ -57,8 +65,35 @@ ok('the serving account is marked and comes first', bar.indexOf('▸D') < bar.in
 ok('the serving account carries its 5h/7d usage', /▸D 28%\/25%/.test(bar));
 ok('a quota-blocked account says WHEN, not a percentage', /B ⛔\d/.test(bar) && !/B \d/.test(bar));
 ok('a terms-walled account says it needs terms, not a clock', /C ⚠terms/.test(bar));
-ok('cost stays on the bar', /≈\$1\.23 api/.test(bar));
+ok('cost stays on the bar, and >= because the fixture has a partial stream', /(≈|≥)\$1\.23 api/.test(bar), bar);
 ok('no separate "opens" cell once every account is visible (it would repeat the ⛔ cell)', !/opens/.test(bar));
+
+// The money half of the hover. These exist because the extension used to keep its OWN rate table, and
+// when the gateway moved to per-model rates the hover kept quoting opus at 15/75 forever. The gateway
+// now publishes the rates it used (status.json -> cost.rates) and the hover only echoes them.
+const covStatus = JSON.parse(JSON.stringify(status));
+const withCost = (patch) => { const s = JSON.parse(JSON.stringify(status)); s.cost = patch; return s; };
+const hover = ext._render(cfg, state, withCost({ ...covStatus.cost, todayUsd: 0.0004 }), true, NOW).tooltip;
+ok('a sub-cent day does not clutter the bar (it reads as noise next to the pool)',
+  !/ api\b/.test(ext._render(cfg, state, withCost({ ...covStatus.cost, todayUsd: 0.0004 }), true, NOW).text));
+ok('but the hover still shows it, with enough digits to read', /\$0\.000400/.test(hover), (hover.match(/\$0\.000400/) || [''])[0]);
+const floorHover = ext._render(cfg, state, withCost({ ...covStatus.cost, coverage: { priced: 40, served: 41, partial: 9 } }), true, NOW);
+ok('a partial stream turns the bar and the hover into a floor (>=), not an equals',
+  floorHover.text.includes('≥') && floorHover.tooltip.includes('>='), floorHover.text);
+const covHover = ext._render(cfg, state, status, true, NOW).tooltip;
+ok('hover states its coverage: priced N of M', /Priced \*\*40 of 41\*\*/.test(covHover), (covHover.match(/Priced[^\n]*/) || [''])[0]);
+ok('hover breaks cost down per model, in tokens', /claude-opus-5-5/.test(covHover) && /40.0k/.test(covHover));
+ok('hover shows the exact rate rows the gateway used, with the table date',
+  /`claude-opus-5-5` 4\/20 in-out, writes 5\/8, hit 0\.2/.test(covHover) && /2026-10-23/.test(covHover));
+ok('hover refuses to invent rates an old gateway did not publish',
+  /not publishing the rates/.test(ext._render(cfg, state, withCost({ ...covStatus.cost, rates: [] }), true, NOW).tooltip));
+ok('stale rates are called out, not presented as current',
+  /days old/.test(ext._render(cfg, state, withCost({ ...covStatus.cost, pricesAsOf: '2025-01-01' }), true, NOW).tooltip));
+const unpHover = ext._render(cfg, state, withCost({ ...covStatus.cost, unpriced: { 'claude-opus-6-0': 3 } }), true, NOW).tooltip;
+ok('unpriced models are named as unpriced rather than priced by guess',
+  /not priced/.test(unpHover) && /claude-opus-6-0/.test(unpHover));
+ok('an empty cost block says nothing is priced rather than showing $0',
+  /nothing priced yet/.test(ext._render(cfg, state, withCost(null), true, NOW).tooltip));
 
 // The hover must still carry the detail the bar now cannot fit.
 ok('hover still table-formats every account', ['B', 'C', 'D'].every((l) => r.tooltip.includes(`**${l}**`)));

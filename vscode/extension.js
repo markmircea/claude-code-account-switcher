@@ -16,14 +16,11 @@ const STATE_PATH = path.join(DIR, 'accounts_state.json');
 const CONFIG_PATH = path.join(DIR, 'config.json');
 const STATUS_PATH = path.join(DIR, 'status.json');
 
-// Mirrors PRICE_TABLE in src/config.mjs. Kept as a copy because the extension must run without
-// importing gateway code; if they drift, `cla-gw cost` is right and the hover is a rounded echo of it,
-// and the hover says which table it used.
-const PRICE_TABLE = {
-  opus:   { in: 15,   out: 75,  cacheWrite: 18.75, cacheRead: 1.5 },
-  sonnet: { in: 3,    out: 15,  cacheWrite: 3.75,  cacheRead: 0.3 },
-  haiku:  { in: 1,    out: 5,   cacheWrite: 1.25,  cacheRead: 0.1 },
-};
+// Rates used to live here as a copied table. That copy is what made the hover quietly wrong: the
+// gateway moved to per-model rates and this file still showed opus at 15/75. The numbers behind a cost
+// figure now come FROM the gateway (status.json -> cost.rates + pricesAsOf), so there is one table and
+// the hover can say when it was last checked instead of asserting rates it never verified.
+const STALE_RATES_DAYS = 90;
 
 function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
@@ -59,7 +56,17 @@ function pct(u, resetEpoch, now) {
 
 const when = (ms) => new Date(ms).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
 const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-const money = (v) => (v == null ? '?' : `$${v < 1 ? v.toFixed(3) : v.toFixed(2)}`);
+// A per-request figure can be $0.00004. Rounding that to "$0.00" reads as "free"; small values keep
+// enough digits to be read, and the bar only shows cost once it is worth reading at all.
+const COST_BAR_MIN_USD = 0.01;
+const tok = (v) => v >= 1e6 ? `${(v / 1e6).toFixed(2)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}k` : String(v || 0);
+// Rates are copied by hand from the pricing page, so the hover says how old the copy is instead of
+// letting a stale table look authoritative. `now` is passed in so the pure render() stays testable.
+function ratesAgeDays(asOf, now) {
+  const t = Date.parse(asOf || '');
+  return Number.isFinite(t) ? Math.floor((now - t) / 86_400_000) : Infinity;
+}
+const money = (v) => (v == null ? '?' : v >= 1 ? `$${v.toFixed(2)}` : v >= 0.01 ? `$${v.toFixed(3)}` : `$${v.toFixed(6)}`);
 
 // Pool's soonest reopening, the same computation pickAccount uses when it has nothing free.
 function poolOpening(pool, st, now) {
@@ -108,7 +115,10 @@ function render(cfg, state, status, up, now = Date.now()) {
   const disabled = cfg.accounts.filter((a) => a.enabled === false).map((a) => `${a.label} off`);
   if (disabled.length) cells.push(disabled.join(' '));
   if (!cells.length) cells.push('none enabled');
-  if (cost && cost.todayUsd) cells.push(`≈${money(cost.todayUsd)} api`);
+  if (cost && cost.todayUsd >= COST_BAR_MIN_USD) {
+    // `>=` when some streams were cut off before their final output count arrived: the total is a floor.
+    cells.push(`${(cost.coverage && cost.coverage.partial) ? '≥' : '≈'}${money(cost.todayUsd)} api`);
+  }
   const text = `$(pulse) gw: ${cells.join(' · ')}`;
 
   // --- the hover: the full picture, including the money ---
@@ -132,26 +142,58 @@ function render(cfg, state, status, up, now = Date.now()) {
     'Switches only when the serving account hits a full 5h or weekly limit. `?` = unknown, or the window reset since it last served.',
     '',
   ];
-  if (cost) {
-    lines.push(`**Cost at API list prices** (what a metered key would have billed for the same tokens)`,
+  if (cost && ((cost.coverage && cost.coverage.priced) || cost.todayUsd)) {
+    const cov = cost.coverage || {};
+    // A stream cut off before its final output count arrived is priced from what did arrive, so the
+    // total is a floor. Showing "=" there would be a claim the data does not support.
+    const floor = cov.partial ? '>=' : '';
+    lines.push(`**Cost at API list prices** — what a metered key would have billed for the same traffic`,
       '',
-      `| today | this gateway run | |`,
+      `| today | this gateway run | by account |`,
       `|---|---|---|`,
-      `| **${money(cost.todayUsd)}** | ${money(cost.totalUsd)} | ${Object.entries(cost.byAccount || {}).map(([a, v]) => `${a} ${money(v)}`).join(' · ') || '—'} |`,
+      `| **${floor}${money(cost.todayUsd)}** | ${floor}${money(cost.totalUsd)} | ${Object.entries(cost.byAccount || {}).map(([a, v]) => `${a} ${money(v)}`).join(' · ') || '—'} |`,
       '');
+    const models = Object.entries(cost.byModel || {}).sort((a, b) => b[1].usd - a[1].usd);
+    if (models.length) {
+      lines.push('| model | reqs | input | output | cache-w | cache-r | searches | cost |',
+        '|---|---|---|---|---|---|---|---|');
+      for (const [m, t] of models) {
+        lines.push(`| ${m} | ${t.n} | ${tok(t.in)} | ${tok(t.out)} | ${tok(t.cw)} | ${tok(t.cr)} | ${t.search || 0} | ${money(t.usd)} |`);
+      }
+      lines.push('', 'Cache reads are priced on purpose: they are 0.1x (0.05x on opus-5-5/sonnet-5-5) and they are',
+        'the bulk of what an agent session would cost, which is exactly what the subscription is rationing.');
+      lines.push('');
+    }
+    // Coverage travels with the total. A cost number that does not say how much traffic it is missing
+    // is how a feature that priced 0 of 2,002 responses looked like a cheap month.
+    lines.push(`Priced **${cov.priced ?? '?'} of ${cov.served ?? '?'}** served responses`
+      + (cov.partial ? `; ${cov.partial} were cut off mid-stream, so the figure is a floor` : '') + '.', '');
+    const unp = Object.entries(cost.unpriced || {});
+    if (unp.length) {
+      lines.push(`⚠ **not priced** (no rate row): ${unp.map(([m, n]) => `\`${m}\` ×${n}`).join(', ')}.`,
+        'Their tokens are counted and their money withheld — add a row in config.json -> `"prices"`.', '');
+    }
     const days = Object.entries(cost.byDay || {}).sort().slice(-7);
     if (days.length) lines.push(`per day: ${days.map(([d, v]) => `${d.slice(5)} ${money(v)}`).join(' · ')}`, '');
-    const fams = Object.keys(PRICE_TABLE).map((f) => {
-      const p = { ...PRICE_TABLE[f], ...((cfg.prices || {})[f] || {}) };
-      return `${f} ${p.in}/${p.out}`;
-    });
-    lines.push('rates per Mtok in/out: ' + fams.join(' · ') + ' — cache reads count at 0.1x, and they are',
-      'the bulk of what an agent session would cost. Override in config.json -> "prices", or run',
-      '`cla-gw cost` for the durable per-model breakdown.',
-      '');
+    const rates = cost.rates || [];
+    if (rates.length) {
+      lines.push(`rates per Mtok the gateway used (table as of \`${cost.pricesAsOf || '?'}\`): `
+        + rates.map((r) => `\`${r.model}\` ${r.in}/${r.out} in-out, writes ${r.w5}/${r.w1h}, hit ${r.cr}`).join(' · '), '');
+      const oldDays = ratesAgeDays(cost.pricesAsOf, now);
+      if (oldDays > STALE_RATES_DAYS) {
+        lines.push(`⚠ those rates are **${oldDays} days old**. Rates move — check`,
+          'platform.claude.com/docs/en/about-claude/pricing and update `src/config.mjs`, or override in',
+          'config.json -> `"prices"`. Run `cla-gw prices` to see the whole table.', '');
+      }
+    } else {
+      lines.push('This gateway is not publishing the rates behind its total — update it, then `cla-gw cost`',
+        'prints the exact rows used. The extension no longer keeps its own copy, because a copy drifts.', '');
+    }
+    lines.push('web search bills $10 per 1,000 searches when usage reports it; code execution bills by time and',
+      'is counted but deliberately not priced.', '');
   } else {
-    lines.push('Cost: nothing recorded yet - the gateway starts counting tokens from the version that',
-      'captures usage. Run `cla-gw cost` for the durable numbers.', '');
+    lines.push('Cost: nothing priced yet. The gateway prices every response it serves AND says how many it',
+      'did not — run `cla-gw cost` for the totals and the coverage.', '');
   }
   if (open) lines.push(`Pool reopens: **${open.label} at ${when(open.readyAt)}**. A chat that stopped at the limit needs one \`continue\` then; the gateway pops the same message when it happens.`, '');
   if (terms.length) lines.push(`**${terms.join(', ')} cannot serve at all** until someone signs into claude.ai as that address and accepts the updated Consumer Terms. Waiting does not fix it.`, '');

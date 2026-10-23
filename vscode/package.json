@@ -1,8 +1,8 @@
 {
   "name": "claude-gw-status",
   "displayName": "claude-gw status",
-  "description": "claude-gw: every Claude account in the pool on the status bar - who is serving, what is left of each window, when a blocked one reopens, and what the traffic would have cost on the API.",
-  "version": "0.2.1",
+  "description": "claude-gw: every Claude account in the pool on the status bar - who is serving, what is left of each window, when a blocked one reopens, and the API-equivalent cost of the traffic with its coverage and rates.",
+  "version": "0.2.2",
   "publisher": "local",
   "engines": {
     "vscode": "^1.80.0"

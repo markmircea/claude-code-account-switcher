@@ -246,9 +246,37 @@ account. The only truthful indicator is:
   `gw→A [A,B]` for the conversation you are in (keyed on `x-claude-code-session-id`). `~` prefix
   means inferred rather than observed for that session. **I did not edit your settings.json**.
 - The VS Code **Claude Code panel draws no `statusLine`** (and mods cannot draw there yet), so
-  `vscode/` holds a tiny extension that puts `gw→C 29%/4% · B 78%/11%` in the window's status bar,
-  with a hover table and a red `claude-gw DOWN` if the gateway stops. Rebuild and install:
-  `python vscode/pack.py` then `code --install-extension vscode/claude-gw-status-0.1.0.vsix --force`.
+  `vscode/` holds a tiny extension that puts **every account in the pool** in the window's status bar —
+  `gw: ▸D 28%/25% · B ?/68% · C ⛔04:00 AM` (`▸` serving, `⛔` blocked until, `⚠terms` needs a human,
+  `off` disabled) — plus the day's API-equivalent cost, a hover table (emails, resets, per-account and
+  per-model cost, the rate rows used), and a red `claude-gw DOWN` if the gateway stops. Rebuild and
+  install: `python vscode/pack.py` then `code --install-extension vscode/claude-gw-status-0.2.2.vsix --force`,
+  then **Developer: Reload Window**.
+
+## What this traffic would have cost on the API
+
+The subscription is flat; the gateway sees the tokens. So it prices them at list, which is the only
+honest way to see what the rationing is actually worth.
+
+```powershell
+cla-gw cost [--days N]   # per model, per day, per account, in tokens and dollars, + coverage
+cla-gw prices            # the rate table behind those numbers, with the date it was copied
+```
+
+- Rates are keyed by **exact model id** (dated table in `src/config.mjs`, `PRICES_AS_OF`), because the
+  multipliers are not constant — a cache hit is 0.1x base input on most models but 0.05x on
+  `claude-opus-5-5` / `sonnet-5-5`. A model the table does not know is reported **UNPRICED**, never
+  priced by guess.
+- Multipliers are read off the response, not assumed: cache TTL (`5m` write 1.25x vs `1h` write 2x),
+  fast mode (a different price list), `inference_geo: "us"` (1.1x), Haiku 5.5's >100k tier.
+- Web search is billed per search ($10/1,000) when `usage` reports it. Code execution is counted but
+  deliberately **not** priced (it bills by execution time).
+- **`cla-gw cost` prints coverage**: `N priced of M costable responses`. A total that does not say how
+  much traffic it is missing is not a total — an earlier version of this feature priced 0 of 2,002
+  responses while its tests were green, because the test fixture was a made-up `usage` shape the
+  scanner could read and real ones it could not.
+- Streams cut off before their final output count make the figure a **floor**, shown as `>=`.
+- Override or extend rates per model or family in `config.json -> "prices"`.
 
 ## Tests
 
@@ -260,8 +288,14 @@ node src/test_selection.mjs # 35 checks: the rotation rules and 429 classificati
 node src/test_sticky.mjs    #  9 checks: sticky routing end to end, real gateway + fake upstream in a
                             #            throwaway data dir (free, touches nothing live, no toasts)
 node src/test_replay.mjs    # 10 checks: mid-request failover against a fake upstream (free, deterministic)
-node src/test_quota_surface.mjs # 22 checks: header auth, per-path re-signing, the quota shim, the
-                            #            bounded hold, and "never hold a reset that is hours away"
+node src/test_quota_surface.mjs # 39 checks: header auth, per-path re-signing, the quota shim, the
+                            #            bounded hold, usage capture off a REAL-shaped SSE stream, and
+                            #            "never hold a reset that is hours away"
+node src/test_costing.mjs   # 39 checks: token capture against usage objects copied verbatim out of
+                            #            captured traffic, and pricing per exact model (TTL split, fast
+                            #            mode, geo multiplier, unpriced-not-guessed)
+node src/test_statusbar.mjs # 26 checks: what the VS Code bar renders, incl. coverage/unpriced/rates —
+                            #            stubs `vscode` and calls the extension's pure render()
 node src/failover_test.mjs  # 11 checks: same against the REAL upstream (costs two tiny completions)
 ```
 

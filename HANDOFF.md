@@ -25,6 +25,10 @@ other. The rules are cheap; follow them.
 ## Live state (as of this commit)
 
 - Running gateway: port 8790, pool `B,C`, A disabled, upstream real.
+- **Restarted 10-23 04:44** (announced first, quiet gap confirmed) to load the costing fix: usage capture
+  now works, rates are per exact model, `status.cost` carries `byModel` / `coverage` / `unpriced` / `rates`.
+- Status-bar extension: **local.claude-gw-status 0.2.2** installed (0.2.1 replaced the one-account bar;
+  0.2.2 removed the extension's own rate table and needs **Reload Window**).
 - Extension auto-updated under us: **2.1.306** is current (2.1.301/305/306 all installed). Probe the
   bundled `resources/native-binary/claude.exe` of 306 from now on.
 - Credential mode: **supported** — `ANTHROPIC_AUTH_TOKEN` is deliberately absent; the local secret
@@ -196,6 +200,30 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   hot-reload will not pick them up; the process has to restart. Before doing it I will check the log for a
   quiet gap (last request 4:12:19, no holds since 20:40) so nobody's turn is cut. Expect ~1 s of refused
   connections; anything mid-stream dies, and a panel chat will just retry.
+- **10-23 04:44 — GATEWAY RESTARTED (as announced above), P0 of costing is live.** Quiet gap confirmed
+  first (last request 04:30:02, no holds since 20:40), so no turn was cut. `stop && start`, ~1 s of refused
+  connections. Proof it works, from one tiny real request (haiku, 15 in / 5 out):
+  `usage {in:15,out:5,cw:0,cr:0,w5:0,w1h:0,search:0,speed:"standard"}` → `costUsd 0.00004`,
+  `priceModel claude-haiku-4-5`, `priceExact true`, and `status.cost.coverage {priced:1, served:1}`.
+  Before this, that same request produced a record with no usage at all.
+  What shipped: brace-balanced usage scan + carry across chunk boundaries (`test_costing.mjs`, 39 checks,
+  fixtures copied verbatim from `.probe/panel_run*.jsonl`); rates per **exact model id** stamped
+  `PRICES_AS_OF = 2026-10-23` (opus-5-5 = 4/20/5/8 + 0.20 hit — the old family row said 15/75/18.75/1.5,
+  which on the captured frame is $0.2497 vs the correct $0.0995); TTL split priced (1h writes 2x); fast mode
+  and `inference_geo` multipliers read off the response; web search $10/1,000; **coverage** in every total
+  (`N priced of M`, `partial -> >=`); unknown models **UNPRICED, never guessed**; `count_tokens` excluded
+  from cost (it bills nothing); one record per response (the `close`/`error` double-fire would otherwise
+  now duplicate money); the long-hold path's record wrote an absolute URL into `path` — fixed to pathname,
+  otherwise held traffic silently misses the cost matcher. New command: `cla-gw prices`.
+  Tests: selection/sticky/quota_surface(39)/costing(39)/statusbar(26) all green. `quota_surface`'s fake
+  upstream now emits a **real-shaped** usage object and asserts `$0.119517` — the fixture that would have
+  caught the original bug.
+- **10-23 04:50 — extension 0.2.2 installed (Reload Window needed): the hover's copied rate table is gone.**
+  It used to keep its own `PRICE_TABLE` and after the gateway moved to per-model rates it would have quoted
+  opus at 15/75 forever — a copy that drifts. The rates now come from the gateway (`status.json ->
+  cost.rates`, `pricesAsOf`): the hover prints the exact rows used, warns when the table is >90 days old,
+  states coverage (`Priced N of M`), names UNPRICED models, breaks cost down per model in tokens, and shows
+  `>=` when streams were cut. Sub-cent days no longer clutter the bar. 26 checks in `test_statusbar.mjs`.
 - **10-23 04:30 — plan only, no code touched: `COSTING-PLAN.md`.** Audited the cost feature against the live
   log and it **has never priced anything**: `with usage: 0` on all 2002 successful `/v1/messages` responses,
   `status.cost` all zeros. Two independent bugs — `scanUsage`'s `/"usage"\s*:\s*\{[^{}]*\}/` cannot match a
@@ -278,11 +306,13 @@ same trap applies to them.
    already sends `x-gw-held: <ms>`.
 3. C's token was pasted into a chat once; rotation was offered and declined for now. Re-raise if the
    account is ever shared or the machine is.
-4. **Cost accounting is live-broken: it has priced 0 of 2,002 successful responses.** Plan written:
-   **`COSTING-PLAN.md`** (read it before touching `scanUsage`/`PRICE_TABLE` — the scanner's regex cannot
-   match a real `usage` object, and `PRICE_TABLE.opus` is Opus 4.1 rates while this pool runs
-   `claude-opus-5-5`, a 3.75x error). Nothing priced is nothing lost yet, but the hover's cost block is
-   decoration until P0 ships.
+4. **Costing: P0 shipped 10-23 04:44 (capture fixed, per-model dated rates, coverage).** Remaining from
+   **`COSTING-PLAN.md`**: (a) the differential probe — a handful of real requests through an actual API key,
+   compared against the Console's bill for those `request-id`s, which is the only way to prove the number
+   rather than the arithmetic; (b) `request-id` idempotency for replays (the double-log is fixed; a client
+   retry that got a real 200 twice is legitimately billed twice, but it should be *visible*); (c) a
+   `--backfill`/honest-absence story for pre-fix days; (d) `probe_upstream`/probe traffic currently lands in
+   the same per-day sums as real chats — label or exclude it.
 
 ## CLAIMS
 
@@ -296,6 +326,6 @@ same trap applies to them.
 | `src/probe_upstream.mjs`, `src/probe_long_hold.mjs` | pi session | 19:40 | released — committed; harness is zero-quota and never touches live config |
 | `src/preflight.mjs` (new), `src/add.mjs`, live `config.json` (D disabled) | pi session (second window) | 12:25 | released — committed; `cla-gw check` added, 36 checks green, D disabled not deleted |
 | `src/vault.mjs`, `src/notify.mjs`, `src/activate.mjs`, `src/cli.mjs`, `src/add.mjs`, `vscode/` (Linux port: platform branches only, Windows paths unchanged) | Claude (linux-port session, worktree `../claude-gw-linux`) | 10-23 00:40 | CLAIMED |
-| `src/config.mjs` (brace-balanced `scanUsage`, dated exact-model `PRICE_TABLE`, `usageCost`), `src/gw.mjs` (unpriced/coverage handling), `src/cli.mjs` (`cost`, `prices`), `src/test_costing.mjs` (new) — P0 of `COSTING-PLAN.md` | pi session (this board's author) | 10-23 04:15 | **CLAIMED** — ⚠ **a gateway RESTART is coming** when these land (`scanUsage`/`PRICE_TABLE` are imported at boot, so `config.json` hot-reload does NOT pick them up). It will cut any in-flight held stream and any armed wait. Will re-check for a quiet gap first. |
-| `vscode/extension.js` (hover: coverage, unpriced, per-model, `≥` floor), `vscode/package.json` (→ 0.2.2) | pi session | 10-23 04:15 | CLAIMED — still overlaps the linux-port `vscode/` claim at `DIR`/version only |
+| `src/config.mjs` (brace-balanced `scanUsage`, dated exact-model `PRICE_TABLE`, `usageCost`), `src/gw.mjs` (unpriced/coverage handling), `src/cli.mjs` (`cost`, `prices`), `src/test_costing.mjs` (new) — P0 of `COSTING-PLAN.md` | pi session (this board's author) | 10-23 04:15 | released — committed; **gateway restarted 04:44** as announced |
+| `vscode/extension.js` (hover: coverage, unpriced, per-model, `≥` floor), `vscode/package.json` (→ 0.2.2) | pi session | 10-23 04:15 | released — committed, 0.2.2 installed; **Reload Window** to pick it up. Still overlapped the linux-port `vscode/` claim at `DIR`/version only |
 | `vscode/extension.js` (`render()` bar only), `vscode/package.json` (0.2.1), `src/test_statusbar.mjs` (new), `HANDOFF.md` | pi session (this board's author) | 10-23 04:05 | released — committed; overlaps the linux-port `vscode/` claim at the `DIR`/version lines only |
