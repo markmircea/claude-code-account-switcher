@@ -394,21 +394,102 @@ export function usageCost(usage, model, cfg) {
     + (usage.cw || 0) * p.cacheWrite + (usage.cr || 0) * p.cacheRead) / 1e6;
   return { usd, family: p.family, price: p };
 }
-export function newUsage() { return { in: 0, out: 0, cw: 0, cr: 0 }; }
+export function newUsage() {
+  const u = { in: 0, out: 0, cw: 0, cr: 0, w5: 0, w1h: 0, think: 0, search: 0, fetch: 0 };
+  // Non-enumerable on purpose: `rec.usage = usage` goes straight into the log, and the rolling carry
+  // of a half-received frame must never appear there.
+  Object.defineProperty(u, 'carry', { value: '', writable: true, enumerable: false });
+  Object.defineProperty(u, 'objects', { value: 0, writable: true, enumerable: false });
+  return u;
+}
 
-// Pull usage out of whatever just came through. A streaming answer carries it twice: message_start has
-// the input side (including the cache splits, which are what make an agent session's bill surprising)
-// and the last message_delta has the output count. Regex over frames rather than parsing the stream:
-// this runs on the hot path of a response we must not disturb, and a misread can only ever mean a
-// wrong number in `cla-gw cost`, never a broken answer.
+// Index of the brace that closes the object opening at `from`, or -1 if it is not complete in this
+// text. Strings and escapes are tracked because a JSON string may contain braces - a tool_result
+// full of code is exactly the payload that used to derail naive brace counting.
+function closeBrace(s, from) {
+  let depth = 0, inStr = false, esc = false;
+  for (let i = from; i < s.length; i++) {
+    const c = s[i];
+    if (esc) { esc = false; continue; }
+    if (c === '\\') { if (inStr) esc = true; continue; }
+    if (c === '"') { inStr = !inStr; continue; }
+    if (inStr) continue;
+    if (c === '{') depth++;
+    else if (c === '}') { if (--depth === 0) return i; }
+  }
+  return -1;
+}
+
+// Merge one parsed usage object. LAST value wins per field, deliberately: a stream carries the input
+// side in message_start and a cumulative output count in the final message_delta, so summing them
+// would bill the prompt twice. Everything nested is the reason this function exists - see scanUsage.
+function mergeUsage(acc, u) {
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  let v;
+  if ((v = num(u.input_tokens)) !== null) acc.in = v;
+  if ((v = num(u.output_tokens)) !== null) acc.out = v;
+  if ((v = num(u.cache_read_input_tokens)) !== null) acc.cr = v;
+  if ((v = num(u.cache_creation_input_tokens)) !== null) acc.cw = v;
+  if (u.cache_creation && typeof u.cache_creation === 'object') {
+    // A 5-minute write costs 1.25x base input, a 1-HOUR write 2x. Treating every write as 5m
+    // undercounts; a real captured frame wrote 12,019 tokens to a 1h cache.
+    if ((v = num(u.cache_creation.ephemeral_5m_input_tokens)) !== null) acc.w5 = v;
+    if ((v = num(u.cache_creation.ephemeral_1h_input_tokens)) !== null) acc.w1h = v;
+  }
+  if (u.output_tokens_details && typeof u.output_tokens_details === 'object') {
+    if ((v = num(u.output_tokens_details.thinking_tokens)) !== null) acc.think = v;
+  }
+  if (u.server_tool_use && typeof u.server_tool_use === 'object') {
+    // Billed per search, not per token ($10 / 1,000), so they have to be kept separate from tokens.
+    if ((v = num(u.server_tool_use.web_search_requests)) !== null) acc.search = v;
+    if ((v = num(u.server_tool_use.web_fetch_requests)) !== null) acc.fetch = v;
+  }
+  // Both of these are pricing multipliers (fast mode 2x, inference_geo "us" 1.1x). Read now, applied
+  // by usageCost, because the response is the only place that says which of them applied.
+  if (typeof u.speed === 'string' && u.speed) acc.speed = u.speed;
+  if (typeof u.inference_geo === 'string' && u.inference_geo) acc.geo = u.inference_geo;
+}
+
+// Pull usage out of whatever just came through.
+//
+// It used to be a regex: /"usage"\s*:\s*\{[^{}]*\}/ - which cannot match a usage object that contains
+// a nested object, and EVERY real usage object does now (cache_creation, server_tool_use,
+// output_tokens_details, iterations). Measured result: 0 of 2,002 successful responses priced. The
+// test stayed green because its fixture was a hand-written flat object - the one shape the regex could
+// read. So this parses properly, and the tests use frames captured from real traffic.
+//
+// A frame can be split across `data` events, so an unfinished object is carried into the next call
+// (bounded: if a stream somehow never closes it, the carry is dropped rather than growing).
+// Still text-frames-only, and still every error swallowed: a wrong number is acceptable, a broken
+// stream never is.
+const CARRY_MAX = 64 * 1024;
 export function scanUsage(acc, text) {
-  for (const m of String(text).matchAll(/"usage"\s*:\s*\{[^{}]*\}/g)) {
+  const buf = (acc.carry || '') + String(text);
+  acc.carry = '';
+  let i = 0;
+  for (;;) {
+    const k = buf.indexOf('"usage"', i);
+    if (k < 0) {
+      // The key itself can straddle a chunk boundary (`..."usa` | `ge":{...}`). Keep the shortest
+      // suffix that could still grow into a "usage" key, and nothing more.
+      if (!acc.carry) {
+        const tail = buf.slice(-16);
+        const q = tail.lastIndexOf('"');
+        if (q >= 0 && '"usage"'.startsWith(tail.slice(q))) acc.carry = tail.slice(q);
+      }
+      break;
+    }
+    const open = buf.indexOf('{', k + 7);
+    if (open < 0) { acc.carry = buf.slice(k); break; }   // cut between the key and its object
+    const end = closeBrace(buf, open);
+    if (end < 0) {                             // object still in flight when the chunk ended
+      if (buf.length - k <= CARRY_MAX) acc.carry = buf.slice(k);
+      break;
+    }
     let u = null;
-    try { u = JSON.parse(m[0].slice(m[0].indexOf('{'))); } catch { continue; }
-    if (typeof u.input_tokens === 'number') acc.in = u.input_tokens;
-    if (typeof u.output_tokens === 'number') acc.out = u.output_tokens;
-    if (typeof u.cache_creation_input_tokens === 'number') acc.cw = u.cache_creation_input_tokens;
-    if (typeof u.cache_read_input_tokens === 'number') acc.cr = u.cache_read_input_tokens;
+    try { u = JSON.parse(buf.slice(open, end + 1)); } catch { u = null; }
+    if (u && typeof u === 'object') { acc.objects++; mergeUsage(acc, u); }
+    i = end + 1;
   }
   return acc;
 }
