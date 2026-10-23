@@ -371,29 +371,126 @@ export function applyQuotaShim(out, shim) {
 // ---------------------------------------------------------------------------
 // What this traffic would have cost on the API. The subscription is flat and the gateway knows the
 // tokens, so the honest number is "tokens x list price", not a guess.
-// Family rates per million tokens. Override per family or per exact model id in config.json ->
-// "prices", e.g. {"prices": {"opus": {"in": 15, "out": 75}}} or {"prices": {"claude-opus-5-5": {...}}}.
-// Cache multipliers follow the published ones (write 1.25x input, read 0.1x), so a stale table only
-// needs the base pair corrected.
-export const PRICE_TABLE = {
-  opus:   { in: 15,   out: 75,  cacheWrite: 18.75, cacheRead: 1.5 },
-  sonnet: { in: 3,    out: 15,  cacheWrite: 3.75,  cacheRead: 0.3 },
-  haiku:  { in: 1,    out: 5,   cacheWrite: 1.25,  cacheRead: 0.1 },
+//
+// Per EXACT model id, in USD per million tokens: in / out / 5m cache write / 1h cache write / cache hit.
+// Absolute rates, not multipliers, because the multipliers are not constant: a cache hit is 0.1x base
+// input on most models but **0.05x on Opus 5.5 and Sonnet 5.5** and 0.025x on Fable/Mythos 5.1. A
+// multiplier table gets that wrong silently.
+//
+// The old table was three families and its `opus` row (15/75/18.75/1.5) was Opus **4.1** pricing while
+// this pool runs claude-opus-5-5 (4/20/5/8 + 0.20 hits) - every number would have been ~3.75x high on
+// input and output, 9.4x on cache writes. Family names now only label a row; they never supply rates.
+//
+// Source: platform.claude.com/docs/en/about-claude/pricing, copied 2026-10-23 (see PRICES_AS_OF).
+// Correct them in config.json -> "prices", per exact model id or per family:
+//   {"prices": {"claude-opus-5-5": {"in": 4}, "haiku": {"in": 1}}}
+export const PRICES_AS_OF = '2026-10-23';
+export const WEB_SEARCH_USD_PER_REQUEST = 10 / 1000; // $10 per 1,000 searches, on top of tokens
+export const US_INFERENCE_MULTIPLIER = 1.1;          // inference_geo: "us" (Claude 4.6+)
+export const PRICES = {
+  'claude-fable-5-1':   { in: 10,   out: 50,  w5: 12.50, w1h: 20,   cr: 0.25 },
+  'claude-mythos-5-1':  { in: 10,   out: 50,  w5: 12.50, w1h: 20,   cr: 0.25 },
+  'claude-fable-5':     { in: 10,   out: 50,  w5: 12.50, w1h: 20,   cr: 1.00 },
+  'claude-mythos-5':    { in: 10,   out: 50,  w5: 12.50, w1h: 20,   cr: 1.00 },
+  'claude-opus-5-5':    { in: 4,    out: 20,  w5: 5,     w1h: 8,    cr: 0.20, fast: { in: 8,  out: 40 } },
+  'claude-opus-5':      { in: 5,    out: 25,  w5: 6.25,  w1h: 10,   cr: 0.50, fast: { in: 10, out: 50 } },
+  'claude-opus-4-8':    { in: 5,    out: 25,  w5: 6.25,  w1h: 10,   cr: 0.50, fast: { in: 10, out: 50 } },
+  'claude-opus-4-7':    { in: 5,    out: 25,  w5: 6.25,  w1h: 10,   cr: 0.50 },
+  'claude-opus-4-6':    { in: 5,    out: 25,  w5: 6.25,  w1h: 10,   cr: 0.50 },
+  'claude-opus-4-5':    { in: 5,    out: 25,  w5: 6.25,  w1h: 10,   cr: 0.50 },
+  'claude-opus-4-1':    { in: 15,   out: 75,  w5: 18.75, w1h: 30,   cr: 1.50 },
+  'claude-opus-4':      { in: 15,   out: 75,  w5: 18.75, w1h: 30,   cr: 1.50 },
+  'claude-sonnet-5-5':  { in: 2,    out: 10,  w5: 2.50,  w1h: 4,    cr: 0.10 },
+  'claude-sonnet-5':    { in: 2,    out: 10,  w5: 2.50,  w1h: 4,    cr: 0.20 },
+  'claude-sonnet-4-6':  { in: 3,    out: 15,  w5: 3.75,  w1h: 6,    cr: 0.30 },
+  'claude-sonnet-4-5':  { in: 3,    out: 15,  w5: 3.75,  w1h: 6,    cr: 0.30 },
+  'claude-sonnet-4':    { in: 3,    out: 15,  w5: 3.75,  w1h: 6,    cr: 0.30 },
+  'claude-haiku-4-5':   { in: 1,    out: 5,   w5: 1.25,  w1h: 2,    cr: 0.10 },
+  'claude-haiku-3-5':   { in: 0.80, out: 4,   w5: 1,     w1h: 1.60, cr: 0.08 },
+  // Haiku 5.5 is priced by prompt length (input + cache reads + cache writes > 100k pays the higher
+  // row, for the WHOLE request). Kept in the table so the day it is used the rates are already right.
+  'claude-haiku-5-5':   { in: 0.10, out: 0.50, w5: 0.125, w1h: 0.20, cr: 0.01,
+                          long: { in: 0.50, out: 2.50, w5: 0.625, w1h: 1.00, cr: 0.05 }, longOver: 100_000 },
 };
-export function priceFor(model, cfg) {
-  const m = String(model || '').toLowerCase();
-  const fam = Object.keys(PRICE_TABLE).find((f) => m.includes(f)) || 'sonnet';
-  const p = { ...PRICE_TABLE[fam] };
-  const over = (cfg && cfg.prices) || {};
-  Object.assign(p, over[fam] || {}, over[m] || {});
-  return { family: fam, ...p };
+const MODEL_DATE_SUFFIX = /-\d{8}$/;
+export function normalizeModel(model) {
+  return String(model || '').toLowerCase().trim().replace(MODEL_DATE_SUFFIX, '');
 }
+export function familyOf(model) {
+  const m = normalizeModel(model);
+  for (const f of ['opus', 'sonnet', 'haiku', 'fable', 'mythos']) if (m.includes(f)) return f;
+  return 'unknown';
+}
+
+export function priceFor(model, cfg) {
+  const key = normalizeModel(model);
+  const family = familyOf(key);
+  const over = (cfg && cfg.prices) || {};
+  const entry = key ? PRICES[key] : null;
+  const own = (key && over[key]) || null;      // rates supplied in config.json for this exact model
+  const byFamily = over[family] || null;
+  // No rates, no number. Guessing from the family name is how a $0.04 request gets reported as $0.15:
+  // a missing total that names the model is better than a wrong one. A config.json row for a model this
+  // table does not know counts as real rates - that override IS the correction.
+  const p = { ...(entry || {}), ...((family === 'unknown' ? null : byFamily) || {}), ...(own || {}) };
+  if (!entry && !own) return { model: key || null, family, exact: false, in: null, out: null, w5: null, w1h: null, cr: null };
+  if (typeof p.in !== 'number' || typeof p.out !== 'number') {
+    return { model: key || null, family, exact: false, incomplete: true, ...p };
+  }
+  return { model: key, family, exact: true, ...p };
+}
+
 export function usageCost(usage, model, cfg) {
   const p = priceFor(model, cfg);
-  const usd = ((usage.in || 0) * p.in + (usage.out || 0) * p.out
-    + (usage.cw || 0) * p.cacheWrite + (usage.cr || 0) * p.cacheRead) / 1e6;
-  return { usd, family: p.family, price: p };
+  if (!p.exact) return { usd: null, family: p.family, model: p.model, exact: false,
+                         incomplete: !!p.incomplete, price: p,
+                         unpriced: p.model || '(no model in the request)' };
+  let { in: rin, out: rout, w5: rw5, w1h: rw1h, cr: rcr } = p;
+  // A config.json row may give only the base pair; the cache multipliers are published (write 1.25x / 2x,
+  // read 0.1x), so derive them instead of producing NaN out of a missing field.
+  if (typeof rw5 !== 'number') rw5 = rin * 1.25;
+  if (typeof rw1h !== 'number') rw1h = rin * 2;
+  if (typeof rcr !== 'number') rcr = rin * 0.1;
+  const applied = [];
+
+  // Haiku 5.5 tier: prompt length counts every input token, including cache reads and writes.
+  if (p.long && ((usage.in || 0) + (usage.cr || 0) + (usage.cw || 0)) > p.longOver) {
+    ({ in: rin, out: rout, w5: rw5, w1h: rw1h, cr: rcr } = p.long);
+    applied.push('long-context tier');
+  }
+  // Fast mode is a different price list, and the response says whether it was used.
+  if (usage.speed === 'fast' && p.fast) {
+    rin = p.fast.in; rout = p.fast.out; applied.push('fast mode');
+  }
+  // Data residency: inference_geo "us" is 1.1x on every category, and it stacks with the two above.
+  if (usage.geo === 'us') {
+    rin *= US_INFERENCE_MULTIPLIER; rout *= US_INFERENCE_MULTIPLIER;
+    rw5 *= US_INFERENCE_MULTIPLIER; rw1h *= US_INFERENCE_MULTIPLIER; rcr *= US_INFERENCE_MULTIPLIER;
+    applied.push('inference_geo us');
+  }
+  // Cache writes: the TTL split is in the response, and 1h writes cost 2x base input against 1.25x for
+  // 5m. Use the split when present; when only the total is present, assume 5m and say so in `applied`.
+  let w5 = usage.w5 || 0, w1h = usage.w1h || 0;
+  if (!w5 && !w1h) { w5 = usage.cw || 0; if (w5) applied.push('cache TTL unknown -> priced as 5m'); }
+  else { const rest = (usage.cw || 0) - w5 - w1h; if (rest > 0) { w5 += rest; applied.push('cache TTL split incomplete'); } }
+
+  const tokens = ((usage.in || 0) * rin + (usage.out || 0) * rout + w5 * rw5 + w1h * rw1h + (usage.cr || 0) * rcr) / 1e6;
+  const tools = (usage.search || 0) * WEB_SEARCH_USD_PER_REQUEST;
+  if (usage.search) applied.push(`${usage.search} web search${usage.search === 1 ? '' : 'es'}`);
+  return { usd: tokens + tools, tokenUsd: tokens, toolUsd: tools, family: p.family, model: p.model,
+           exact: true, applied, price: { in: rin, out: rout, w5: rw5, w1h: rw1h, cr: rcr } };
 }
+// The rate rows behind a total, for the hover and `cla-gw cost`. A cost number a reader cannot check is
+// not a cost number; this is what makes "which rates produced this?" answerable without opening source.
+export function ratesInPlay(cfg, seenModels = []) {
+  const over = (cfg && cfg.prices) || {};
+  const keys = [...new Set(seenModels.filter(Boolean))].filter((k) => PRICES[k] || over[k]);
+  return keys.map((k) => {
+    const p = priceFor(k, cfg);
+    return { model: k, in: p.in, out: p.out, w5: p.w5, w1h: p.w1h, cr: p.cr };
+  });
+}
+
 export function newUsage() {
   const u = { in: 0, out: 0, cw: 0, cr: 0, w5: 0, w1h: 0, think: 0, search: 0, fetch: 0 };
   // Non-enumerable on purpose: `rec.usage = usage` goes straight into the log, and the rolling carry

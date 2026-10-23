@@ -13,7 +13,7 @@ import http from 'node:http';
 import { Readable } from 'node:stream';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { loadConfig, saveConfig, pickAccount, pool, availability, setModelGate, classify429, LOG_PATH, PID_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState, writeAccountState, poolOpening, poolQuotaShim, applyQuotaShim, isInferencePath, isConsentWall, markConsentRequired, CONSENT_PARK_MS, newUsage, scanUsage, usageCost, poolReopening } from './config.mjs';
+import { loadConfig, saveConfig, pickAccount, pool, availability, setModelGate, classify429, LOG_PATH, PID_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState, writeAccountState, poolOpening, poolQuotaShim, applyQuotaShim, isInferencePath, isConsentWall, markConsentRequired, CONSENT_PARK_MS, newUsage, scanUsage, usageCost, poolReopening, PRICES_AS_OF, ratesInPlay } from './config.mjs';
 import { notifySwitch, notifyPoolOpen, notifyConsent } from './notify.mjs';
 import { resolveBearer, describeIdentity } from './creds.mjs';
 
@@ -27,12 +27,22 @@ const DECODED_AWAY = new Set(['content-encoding', 'content-length']);
 const MAX_BODY = 64 * 1024 * 1024;
 
 const startedAt = Date.now();
-const stats = { requests: 0, byAccount: {}, byAccountCost: {}, costUsd: 0, costByDay: {}, errors: 0, recent: [] };
+const stats = {
+  requests: 0, byAccount: {}, byAccountCost: {}, costUsd: 0, costByDay: {}, costByModel: {},
+  // Coverage: how many costable responses were served vs how many actually produced a usage object.
+  // Without this, a capture bug is indistinguishable from a quiet day - which is exactly how the last
+  // one survived (0 of 2,002 priced, 38 green tests).
+  servedCostable: 0, pricedResponses: 0, partialResponses: 0,
+  unpriced: {}, unpricedTokens: {},
+  errors: 0, recent: [],
+};
 const dayKey = (ts = Date.now()) => new Date(ts).toISOString().slice(0, 10);
 
 // stats is per-process, but the status bar shows "today". Without this, a restart mid-day would drop
 // the day's spend to $0.00 and the number would silently be wrong. The log is the durable record, so
 // the day is re-read from it on boot (tail only - it is an append-only file that grows all week).
+// Records written before usage capture worked have neither `usage` nor `usageMiss`, so they are skipped:
+// the day starts from zero and coverage counts only what this version could actually see.
 try {
   const raw = fs.readFileSync(LOG_PATH, 'utf8');
   const tail = raw.length > 4_000_000 ? raw.slice(-4_000_000) : raw;
@@ -40,13 +50,77 @@ try {
     if (!line.trim()) continue;
     let l = null;
     try { l = JSON.parse(line); } catch { continue; }
-    if (!l || !l.usage || typeof l.costUsd !== 'number') continue;
+    if (!l) continue;
+    if (l.usageMiss) { if (l.path === '/v1/messages' && l.status < 400) stats.servedCostable++; continue; }
+    if (!l.usage) continue;
+    if (l.usageUncosted) continue;                    // count_tokens: usage, but nothing billed
+    if (l.path === '/v1/messages') stats.servedCostable++;
+    if (typeof l.costUsd !== 'number') {
+      if (l.unpriced) { stats.unpriced[l.unpriced] = (stats.unpriced[l.unpriced] || 0) + 1; }
+      continue;
+    }
+    stats.pricedResponses++;
+    if (l.usagePartial) stats.partialResponses++;
     const dk = dayKey(l.ts);
     stats.costByDay[dk] = (stats.costByDay[dk] || 0) + l.costUsd;
     stats.costUsd += l.costUsd;
     if (l.account) stats.byAccountCost[l.account] = (stats.byAccountCost[l.account] || 0) + l.costUsd;
+    const m = l.priceModel || l.model || 'unknown';
+    const bm = stats.costByModel[m] || (stats.costByModel[m] = { usd: 0, n: 0, in: 0, out: 0, cw: 0, cr: 0, search: 0 });
+    bm.usd += l.costUsd; bm.n++;
+    bm.in += l.usage.in || 0; bm.out += l.usage.out || 0;
+    bm.cw += l.usage.cw || 0; bm.cr += l.usage.cr || 0; bm.search += l.usage.search || 0;
   }
 } catch { /* no log yet */ }
+
+// Turn a scanned usage object into money and book it - in ONE place, because the normal path and the
+// long-hold path both stream a response, and a pricing fix that lands in one and not the other is a
+// silent discrepancy between what a held chat cost and what the same chat cost unheld.
+function bookUsage(rec, usage, model, cfg) {
+  const costable = rec.path === '/v1/messages' && rec.status < 400;
+  if (costable) stats.servedCostable++;
+  if (!(usage.in || usage.out || usage.cw || usage.cr)) {
+    // A served inference response with no usage is a capture failure, not a free request.
+    if (costable) rec.usageMiss = 'no usage object in the response';
+    return;
+  }
+  if (!costable) {
+    // /v1/messages/count_tokens answers with a usage object and bills nothing. Pricing it would invent
+    // cost out of thin air (it is called constantly by Claude Code's context tracking).
+    rec.usageUncosted = rec.path;
+    return;
+  }
+  const cost = usageCost(usage, model, cfg);
+  rec.usage = usage;
+  rec.priceFamily = cost.family;
+  rec.priceModel = cost.model || null;
+  rec.priceExact = cost.exact;
+  if (cost.incomplete) rec.priceIncomplete = true;   // a config.json row missing rates: named, not guessed
+  if (cost.applied && cost.applied.length) rec.priceApplied = cost.applied;
+  if (cost.usd === null) {
+    // No rates for this model: no money number. Record the tokens and name the model - a guessed
+    // family rate is how a $0.04 request gets reported as $0.15.
+    rec.unpriced = cost.unpriced;
+    stats.unpriced[rec.unpriced] = (stats.unpriced[rec.unpriced] || 0) + 1;
+    stats.unpricedTokens[rec.unpriced] = (stats.unpricedTokens[rec.unpriced] || 0)
+      + ((usage.in || 0) + (usage.out || 0) + (usage.cw || 0) + (usage.cr || 0));
+    return;
+  }
+  stats.pricedResponses++;
+  // Input side known, final output count never arrived (aborted or errored stream): the number is a
+  // floor, and saying so beats presenting it as exact.
+  if (!usage.out && usage.in) { rec.usagePartial = true; stats.partialResponses++; }
+  rec.costUsd = Number(cost.usd.toFixed(6));
+  stats.costUsd += cost.usd;
+  const dk = dayKey(rec.ts || Date.now());
+  stats.costByDay[dk] = (stats.costByDay[dk] || 0) + cost.usd;
+  if (rec.account) stats.byAccountCost[rec.account] = (stats.byAccountCost[rec.account] || 0) + cost.usd;
+  const m = rec.priceModel || 'unknown';
+  const bm = stats.costByModel[m] || (stats.costByModel[m] = { usd: 0, n: 0, in: 0, out: 0, cw: 0, cr: 0, search: 0 });
+  bm.usd += cost.usd; bm.n++;
+  bm.in += usage.in || 0; bm.out += usage.out || 0;
+  bm.cw += usage.cw || 0; bm.cr += usage.cr || 0; bm.search += usage.search || 0;
+}
 
 // Per-account quota state, learned from the unified rate-limit headers that EVERY /v1/messages
 // response carries (F27) - including for vault tokens, which cannot read /api/oauth/usage at all
@@ -169,9 +243,14 @@ function writeStatus(cfg, force = false) {
       byAccount: stats.byAccount,
       requests: stats.requests,
       errors: stats.errors,
-      // "what would this have cost on the API" - today, and since this gateway process started
+      // "what would this have cost on the API" - today, and since this gateway process started.
+      // coverage/unpriced/partial are here because a cost number without them is unverifiable: the bar
+      // has to be able to say how much of the traffic it did NOT price.
       cost: { todayUsd: stats.costByDay[dayKey()] || 0, totalUsd: stats.costUsd,
-        byDay: stats.costByDay, byAccount: stats.byAccountCost },
+        byDay: stats.costByDay, byAccount: stats.byAccountCost, byModel: stats.costByModel,
+        coverage: { priced: stats.pricedResponses, served: stats.servedCostable, partial: stats.partialResponses },
+        unpriced: stats.unpriced, unpricedTokens: stats.unpricedTokens,
+        pricesAsOf: PRICES_AS_OF, rates: ratesInPlay(cfg, Object.keys(stats.costByModel)) },
       opening: poolReopening(cfg, accountState, now),
       sessions: Array.from(sessions.entries()).slice(-25),
       accounts: accountState,
@@ -327,21 +406,16 @@ async function holdStreamed({ req, res, cfg, body, url, model, sessionId, t0, re
       let bytes = 0;
       const usage = newUsage();
       src.on('data', (c) => { bytes += c.length; try { scanUsage(usage, c.toString('utf8')); } catch {} });
+      // `url` here is absolute (it is the upstream URL), so the pathname has to be taken from it -
+      // otherwise the record's `path` disagrees with the normal path's and cost coverage cannot match.
+      const rec = { ts: Date.now(), account: sel?.account?.label || null, path: new URL(url).pathname,
+        status: up.status, sessionId, model, bytes, heldMs: waitMs, totalMs: Date.now() - t0, resumed: true };
       src.on('close', () => {
-        const extra = {};
-        if (usage.in || usage.out || usage.cw || usage.cr) {
-          const cost = usageCost(usage, model, cfg);
-          extra.usage = usage; extra.costUsd = Number(cost.usd.toFixed(6));
-          stats.costUsd += cost.usd;
-          const dk = dayKey();
-          stats.costByDay[dk] = (stats.costByDay[dk] || 0) + cost.usd;
-          if (sel?.account?.label) {
-            stats.byAccountCost[sel.account.label] = (stats.byAccountCost[sel.account.label] || 0) + cost.usd;
-          }
-        }
-        logLine({ ts: Date.now(), account: sel?.account?.label || null, path: url.split('?')[0],
-          status: up.status, sessionId, model, bytes, heldMs: waitMs, totalMs: Date.now() - t0,
-          resumed: true, ...extra });
+        rec.bytes = bytes; rec.totalMs = Date.now() - t0;
+        bookUsage(rec, usage, model, cfg);
+        logLine(rec);
+        noteSession(sessionId, sel?.account?.label || null, up.status);
+        writeStatus(cfg);
       });
       src.on('error', () => { try { res.destroy(); } catch {} });
       src.pipe(res);
@@ -687,25 +761,21 @@ async function handle(req, res) {
     bytes += c.length;
     if (tap) { try { scanUsage(usage, c.toString('utf8')); } catch { /* never break a stream */ } }
   });
-  src.on('close', () => {
+  // 'close' and 'error' can both fire for one response. While cost was only a log line that merely
+  // duplicated a record; now it would duplicate money, so the record is written once.
+  let logged = false;
+  function finish(extra, forceStatus = false) {
+    if (logged) return;
+    logged = true;
+    if (extra) Object.assign(rec, extra);
     rec.bytes = bytes; rec.totalMs = Date.now() - t0;
-    if (usage.in || usage.out || usage.cw || usage.cr) {
-      const cost = usageCost(usage, model, cfg);
-      rec.usage = usage; rec.costUsd = Number(cost.usd.toFixed(6)); rec.priceFamily = cost.family;
-      stats.costUsd += cost.usd;
-      const dk = dayKey();
-      stats.costByDay[dk] = (stats.costByDay[dk] || 0) + cost.usd;
-      stats.byAccountCost[sel.account.label] = (stats.byAccountCost[sel.account.label] || 0) + cost.usd;
-    }
+    bookUsage(rec, usage, model, cfg);
     logLine(rec);
     noteSession(sessionId, sel.account.label, up.status);
-    writeStatus(cfg);
-  });
-  src.on('error', (e) => {
-    rec.streamErr = String(e?.message).slice(0, 200); rec.bytes = bytes; logLine(rec); res.destroy();
-    noteSession(sessionId, sel.account.label, up.status);
-    writeStatus(cfg, true);
-  });
+    writeStatus(cfg, forceStatus);
+  }
+  src.on('close', () => finish());
+  src.on('error', (e) => { res.destroy(); finish({ streamErr: String(e?.message).slice(0, 200) }, true); });
   res.on('close', () => { if (!rec.finished) { rec.clientAbort = true; src.destroy(); } });
   res.on('finish', () => { rec.finished = true; });
   src.pipe(res);

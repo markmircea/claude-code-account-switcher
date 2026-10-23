@@ -15,7 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { newUsage, scanUsage, usageCost, priceFor } from './config.mjs';
+import { newUsage, scanUsage, usageCost, priceFor, ratesInPlay, PRICES_AS_OF } from './config.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 let fail = 0;
@@ -83,6 +83,79 @@ ok('an all-zero usage frame leaves the totals at zero (the caller must not count
 ok('usage object serializes cleanly into the log (no carry/objects keys)',
   (() => { const keys = Object.keys(JSON.parse(JSON.stringify(scan(FIXTURES[0].text))));
     return !keys.includes('carry') && !keys.includes('objects'); })());
+
+// ---------------------------------------------------------------------------
+// Pricing: per exact model id, dated, and never guessed.
+// The old table was three families with opus at Opus 4.1 rates (15/75/18.75/1.5) while this pool runs
+// claude-opus-5-5 (4/20/5/8 + 0.20 hits). Against the captured frame above that is not a rounding
+// error - it is ~2.5x the money. These numbers come from platform.claude.com pricing, 2026-10-23.
+const USD = (u, m, cfg) => usageCost(u, m, cfg).usd;
+const money = (v) => Math.round(v * 1e7) / 1e7;
+const realUsage = { in: a.in, out: a.out, cw: a.cw, cr: a.cr, w5: a.w5, w1h: a.w1h, search: a.search };
+
+ok('exact-model rates are the ones actually published for the model in use',
+  (() => { const p = priceFor('claude-opus-5-5', {});
+    return p.exact === true && p.in === 4 && p.out === 20 && p.w5 === 5 && p.w1h === 8 && p.cr === 0.2; })(),
+  JSON.stringify(priceFor('claude-opus-5-5', {})));
+ok('the captured frame priced at opus-5-5 rates',
+  Math.abs(USD(realUsage, 'claude-opus-5-5', {}) - 0.0994774) < 1e-9, `${USD(realUsage, 'claude-opus-5-5', {})}`);
+ok('the old family table would have overstated that same response by >2x (kept visible)',
+  (() => { const old = (2 * 15 + 8 * 75 + 12019 * 18.75 + 15787 * 1.5) / 1e6;
+    return old / USD(realUsage, 'claude-opus-5-5', {}) > 2; })(),
+  `old $${((2 * 15 + 8 * 75 + 12019 * 18.75 + 15787 * 1.5) / 1e6).toFixed(4)} vs new $${USD(realUsage, 'claude-opus-5-5', {}).toFixed(4)}`);
+ok('a date-suffixed model id maps to its row (claude-opus-4-5-20251101)',
+  (() => { const p = priceFor('claude-opus-4-5-20251101', {});
+    return p.model === 'claude-opus-4-5' && p.in === 5 && p.cr === 0.5; })());
+
+// An unknown model must produce NO number. A guess is how a $0.04 request gets reported as $0.15.
+for (const m of ['x', '', null, 'claude-something-new']) {
+  const c = usageCost({ in: 1000, out: 100 }, m, {});
+  ok(`unknown model "${m}" is unpriced, not guessed`,
+    c.usd === null && c.exact === false && !!c.unpriced, JSON.stringify({ usd: c.usd, unpriced: c.unpriced }));
+}
+
+// Cache writes: 5m is 1.25x base input, 1h is 2x. The TTL split is in the response and has to be used.
+const w5only = { in: 0, out: 0, cw: 1000, cr: 0, w5: 1000, w1h: 0 };
+const w1only = { in: 0, out: 0, cw: 1000, cr: 0, w5: 0, w1h: 1000 };
+ok('a 1-hour cache write costs 1.6x a 5-minute one on opus-5-5 (8 vs 5 per Mtok)',
+  USD(w1only, 'claude-opus-5-5', {}) / USD(w5only, 'claude-opus-5-5', {}) === 1.6,
+  `${USD(w5only, 'claude-opus-5-5', {})} -> ${USD(w1only, 'claude-opus-5-5', {})}`);
+const noSplit = usageCost({ in: 0, out: 0, cw: 1000, cr: 0 }, 'claude-opus-5-5', {});
+ok('when the response gives no TTL split, the 5m price is used and the assumption is named',
+  Math.abs(noSplit.usd - 0.005) < 1e-12 && noSplit.applied.some((s) => s.includes('5m')), JSON.stringify(noSplit.applied));
+
+// Charges that are not tokens at all.
+const searched = usageCost({ in: 1e6, out: 0, cw: 0, cr: 0, search: 3 }, 'claude-opus-5-5', {});
+ok('web search bills per search ($10/1,000) on top of tokens',
+  Math.abs(searched.toolUsd - 0.03) < 1e-12 && Math.abs(searched.usd - 4.03) < 1e-12, JSON.stringify({ tokens: searched.tokenUsd, tool: searched.toolUsd }));
+
+// Multipliers the response itself declares.
+const fast = usageCost({ in: 1000, out: 1000, cw: 0, cr: 0, speed: 'fast' }, 'claude-opus-5-5', {});
+const std = usageCost({ in: 1000, out: 1000, cw: 0, cr: 0, speed: 'standard' }, 'claude-opus-5-5', {});
+ok('fast mode prices at the fast list (opus-5-5 8/40, i.e. 2x)', Math.abs(fast.usd / std.usd - 2) < 1e-9,
+  `${std.usd} -> ${fast.usd}`);
+const us = usageCost({ in: 1000, out: 1000, cw: 0, cr: 0, geo: 'us' }, 'claude-opus-5-5', {});
+ok('inference_geo "us" is 1.1x', Math.abs(us.usd / std.usd - 1.1) < 1e-9, `${std.usd} -> ${us.usd}`);
+ok('fast mode and data residency stack',
+  Math.abs(usageCost({ in: 1000, out: 1000, speed: 'fast', geo: 'us' }, 'claude-opus-5-5', {}).usd / std.usd - 2.2) < 1e-9);
+const bigPrompt = { in: 60000, out: 10, cw: 50000, cr: 0, w5: 50000, w1h: 0 };
+ok('haiku-5-5 pays the long-context row for the WHOLE request past 100k prompt tokens',
+  usageCost(bigPrompt, 'claude-haiku-5-5', {}).applied.some((s) => s.includes('long-context')));
+
+// config.json overrides still win, per model and per family.
+ok('config prices override per exact model', USD({ in: 1e6, out: 0 }, 'claude-opus-5-5', { prices: { 'claude-opus-5-5': { in: 1 } } }) === 1);
+ok('config prices override per family', USD({ in: 1e6, out: 0 }, 'claude-opus-5-5', { prices: { opus: { in: 2 } } }) === 2);
+ok('config can supply rates for a model the table does not know',
+  USD({ in: 1e6, out: 1e6 }, 'claude-brand-new', { prices: { 'claude-brand-new': { in: 7, out: 35, cr: 0.7 } } }) === 42);
+ok('a half-filled override is reported incomplete rather than priced with a default for output',
+  (() => { const c = usageCost({ in: 1e6, out: 1e6 }, 'claude-brand-new', { prices: { 'claude-brand-new': { in: 7 } } });
+    return c.usd === null && c.incomplete === true; })());
+
+// The rates behind a total have to be nameable, or the total cannot be checked.
+ok('ratesInPlay names only the models actually seen',
+  ratesInPlay({}, ['claude-opus-5-5', 'claude-haiku-4-5']).map((r) => r.model).join(',') === 'claude-opus-5-5,claude-haiku-4-5',
+  ratesInPlay({}, ['claude-opus-5-5', 'claude-haiku-4-5']).map((r) => r.model).join(','));
+ok('the table carries its date, because rates move', /^\d{4}-\d{2}-\d{2}$/.test(PRICES_AS_OF), PRICES_AS_OF);
 
 console.log(fail ? `\n${fail} FAILED` : '\ntoken capture verified against captured traffic');
 process.exit(fail ? 1 : 0);

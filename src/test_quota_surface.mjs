@@ -48,7 +48,13 @@ function fakeUpstream() {
       const next = script.shift() || { status: 200, headers: { 'anthropic-ratelimit-unified-status': 'allowed' }, body: '{}' };
       if (next.status === 200 && req.url.startsWith('/v1/messages')) {
         res.writeHead(200, { 'content-type': 'text/event-stream', ...(next.headers || {}) });
-        res.end('event: message_start\ndata: {"type":"message_start","message":{"id":"x","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n'
+        // Shaped like the real thing on purpose - nested cache_creation, server_tool_use, thinking
+        // details. A flat hand-written fixture is how "0 of 2,002 responses priced" stayed green: the
+        // broken regex could read the made-up shape and none of the real ones.
+        res.end('event: message_start\n'
+          + 'data: {"type":"message_start","message":{"id":"x","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":2,"cache_creation_input_tokens":12019,"cache_read_input_tokens":15787,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":12019},"output_tokens":8,"service_tier":"standard","inference_geo":"global","speed":"standard"}}}\n\n'
+          + 'event: message_delta\n'
+          + 'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10,"output_tokens_details":{"thinking_tokens":0},"server_tool_use":{"web_search_requests":2,"web_fetch_requests":0},"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":12019},"speed":"standard"}}\n\n'
           + 'event: message_stop\ndata: {"type":"message_stop"}\n\n');
         return;
       }
@@ -140,12 +146,18 @@ async function main() {
     let r = await call('/v1/messages?beta=true', { bearer: null, body: { model: 'claude-opus-5-5', messages: [] } });
     ok(r.status === 200, 'x-gw-secret header authenticates', `HTTP ${r.status}`);
     const served = readLog().find((l) => l.status === 200 && l.usage);
-    ok(!!served && served.usage.in === 1 && served.usage.out === 1,
-       'token usage is captured off the response the client is already receiving',
+    ok(!!served && served.usage.in === 2 && served.usage.out === 10
+       && served.usage.cw === 12019 && served.usage.cr === 15787,
+       'token usage is captured off the response the client is already receiving (nested usage object)',
        served ? JSON.stringify(served.usage) : 'no usage record');
-    ok(!!served && served.costUsd > 0 && served.priceFamily === 'opus',
-       'the same tokens are priced at API list (cla-opus-5-5 -> opus family)',
-       served ? `$${served.costUsd} @ ${served.priceFamily}` : '');
+    ok(!!served && served.usage.w1h === 12019 && served.usage.w5 === 0,
+       'the cache TTL split survives the stream (1h writes price at 2x, not 1.25x)',
+       served ? JSON.stringify({ w5: served.usage.w5, w1h: served.usage.w1h }) : '');
+    // in 2x$4 + out 10x$20 + 1h writes 12,019x$8 + reads 15,787x$0.20 + 2 searches x$0.01
+    ok(!!served && Math.abs(served.costUsd - 0.119517) < 1e-6 && served.priceModel === 'claude-opus-5-5'
+       && served.priceExact === true,
+       'priced at the exact model row, web search included',
+       served ? `$${served.costUsd} @ ${served.priceModel} ${JSON.stringify(served.priceApplied || [])}` : '');
     script = [{ status: 200, headers: { 'anthropic-ratelimit-unified-status': 'allowed' } }];
     r = await call('/v1/messages?beta=true', { headerSecret: null, bearer: `Bearer ${SECRET}` });
     ok(r.status === 200, 'legacy bearer secret still works (transition window)', `HTTP ${r.status}`);

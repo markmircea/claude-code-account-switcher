@@ -16,7 +16,7 @@ import { addAccount } from './add.mjs';
 import { vaultLs, vaultRm } from './vault.mjs';
 import { activate, deactivate, doctor, runWithoutGateway } from './activate.mjs';
 import { preflightAccount } from './preflight.mjs';
-import { priceFor, PRICE_TABLE } from './config.mjs';
+import { priceFor, familyOf, PRICES, PRICES_AS_OF, ratesInPlay, WEB_SEARCH_USD_PER_REQUEST } from './config.mjs';
 
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
 const argv = process.argv.slice(2);
@@ -252,13 +252,22 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       const di = argv.indexOf('--days');
       const days = di > 0 && argv[di + 1] ? Number(argv[di + 1]) : 7;
       const since = Date.now() - days * 86400_000;
-      let rows = [];
+            let rows = [];
       try {
         rows = fs.readFileSync(LOG_PATH, 'utf8').split('\n').filter(Boolean)
           .map((s) => { try { return JSON.parse(s); } catch { return null; } })
-          .filter((l) => l && l.usage && l.ts >= since);
+          .filter((l) => l && l.ts >= since);
       } catch { console.log(`no log yet at ${LOG_PATH}`); return; }
-      if (!rows.length) {
+      // Coverage comes from the records this version writes: a served inference response either produced
+      // a usage object or produced a `usageMiss` marker. Records from before capture worked have neither,
+      // and counting those in the denominator would report a capture failure as a quiet week.
+      const costable = rows.filter((l) => l.path === '/v1/messages' && l.status < 400 && (l.usage || l.usageMiss));
+      const missed = costable.filter((l) => l.usageMiss);
+      const partial = costable.filter((l) => l.usagePartial);
+      const unpriced = new Map();
+      for (const l of costable) if (l.unpriced) unpriced.set(l.unpriced, (unpriced.get(l.unpriced) || 0) + 1);
+      rows = costable.filter((l) => typeof l.costUsd === 'number');
+      if (!costable.length) {
         console.log(`no token usage recorded in the last ${days} day(s).`);
         console.log('usage is captured from responses the gateway serves, so this needs traffic AND a');
         console.log('gateway running the version that records it (the log line carries a "usage" object).');
@@ -266,10 +275,11 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       }
       const byModel = new Map(), byAccount = new Map(), byDay = new Map();
       for (const l of rows) {
-        const m = l.model || 'unknown';
-        const t = byModel.get(m) || { in: 0, out: 0, cw: 0, cr: 0, usd: 0, n: 0 };
+        const m = l.priceModel || l.model || 'unknown';
+        const t = byModel.get(m) || { in: 0, out: 0, cw: 0, cr: 0, search: 0, usd: 0, n: 0 };
         t.in += l.usage.in || 0; t.out += l.usage.out || 0;
         t.cw += l.usage.cw || 0; t.cr += l.usage.cr || 0;
+        t.search += l.usage.search || 0;
         t.usd += l.costUsd || 0; t.n++;
         byModel.set(m, t);
         const a = byAccount.get(l.account || '?') || { usd: 0, n: 0 };
@@ -281,22 +291,60 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       const money = (v) => `$${v.toFixed(v < 1 ? 4 : 2)}`;
       const tok = (v) => v >= 1e6 ? `${(v / 1e6).toFixed(2)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}k` : String(v);
       const total = [...byModel.values()].reduce((a, t) => a + t.usd, 0);
-      console.log(`API-equivalent cost for the last ${days} day(s), from ${rows.length} served responses\n`);
-      console.log('  model                       reqs    input   output   cache-w   cache-r    list price');
+      // A stream that carried the input side but whose final output count never arrived makes the total a
+      // floor. Say that instead of presenting a guess as a figure.
+      const floor = partial.length ? '>=' : '';
+      console.log(`API-equivalent cost for the last ${days} day(s): ${rows.length} priced responses`
+        + (partial.length ? `, ${partial.length} partial (total is a FLOOR)` : '') + '\n');
+      console.log('  model                     reqs    input   output   cache-w   cache-r  search  list price');
       for (const [m, t] of [...byModel.entries()].sort((a, b) => b[1].usd - a[1].usd)) {
-        console.log(`  ${m.padEnd(25)} ${String(t.n).padStart(5)} ${tok(t.in).padStart(8)} ${tok(t.out).padStart(8)} ${tok(t.cw).padStart(9)} ${tok(t.cr).padStart(9)} ${money(t.usd).padStart(11)}`);
+        console.log(`  ${m.padEnd(25)} ${String(t.n).padStart(5)} ${tok(t.in).padStart(8)} ${tok(t.out).padStart(8)} ${tok(t.cw).padStart(9)} ${tok(t.cr).padStart(9)} ${String(t.search).padStart(7)} ${(floor + money(t.usd)).padStart(12)}`);
       }
-      console.log(`\n  total at list: ${money(total)}`);
+      console.log(`\n  total at list: ${floor}${money(total)}`);
       console.log(`  (cache reads are included on purpose - they are why a long agent session would look`);
       console.log(`   ruinous on a metered key and are exactly what the subscription is buying)`);
       console.log(`\n  by day:     ${[...byDay.entries()].sort().map(([d, v]) => `${d.slice(5)} ${money(v)}`).join('  ')}`);
       console.log(`  by account: ${[...byAccount.entries()].sort((a, b) => b[1].usd - a[1].usd).map(([a, v]) => `${a} ${money(v.usd)}/${v.n}req`).join('  ')}`);
-      const fams = [...new Set(rows.map((l) => l.priceFamily).filter(Boolean))];
-      console.log(`\n  rates used (USD per Mtok): ${fams.map((f) => { const p = priceFor('claude-' + f, cfg); return `${f} in ${p.in} / out ${p.out} / cacheW ${p.cacheWrite} / cacheR ${p.cacheRead}`; }).join('   ')}`);
-      console.log(`  (defaults for unknown families: sonnet). Correct them in ${CONFIG_PATH}`);
-      console.log(`  e.g. "prices": {"opus": {"in": 15, "out": 75}} or per exact model id.`);
+      // Coverage belongs next to the total. 0 of 2,002 responses once priced while 38 checks were green:
+      // how much traffic was NOT priced is part of what the number means.
+      console.log(`\n  coverage:   ${rows.length} priced of ${costable.length} costable responses`
+        + ` (${missed.length} served with no usage object${partial.length ? `, ${partial.length} partial` : ''})`);
+      if (unpriced.size) {
+        console.log(`  UNPRICED:   ${[...unpriced.entries()].map(([m, n]) => `${m} x${n}`).join(', ')}`);
+        console.log(`              no row in the price table, so their tokens are counted but not priced:`);
+        console.log(`              "prices": {"<model id>": {"in": 0, "out": 0, "w5": 0, "w1h": 0, "cr": 0}}`);
+      }
+      const rates = ratesInPlay(cfg, [...byModel.keys()]);
+      console.log(`\n  rates used (USD per Mtok, table as of ${PRICES_AS_OF}):`);
+      for (const r of rates) {
+        console.log(`    ${r.model.padEnd(22)} in ${r.in} / out ${r.out} / 5m write ${r.w5} / 1h write ${r.w1h} / cache hit ${r.cr}`);
+      }
+      console.log(`    web search is billed separately at $${WEB_SEARCH_USD_PER_REQUEST * 1000} per 1,000 searches, and is in the total when usage reports it.`);
+      console.log(`  Stale or wrong? Correct them in ${CONFIG_PATH}`);
+      console.log(`  e.g. "prices": {"claude-opus-5-5": {"in": 4, "out": 20}} or per family: {"opus": {"in": 4}}.`);
+      console.log('  `cla-gw prices` prints the whole table.');
       return;
     }
+
+    case 'prices': {
+      // The table behind every cost number, with its date. Rates move; an undated table is a slow lie.
+      console.log(`Claude API list prices, USD per million tokens - copied ${PRICES_AS_OF}`);
+      console.log('source: platform.claude.com/docs/en/about-claude/pricing (check it; rates change)\n');
+      console.log('  model                 input  output  5m write  1h write  cache hit');
+      for (const [m, p] of Object.entries(PRICES)) {
+        const q = priceFor(m, cfg);
+        const over = q.in !== p.in || q.out !== p.out || q.w5 !== p.w5 || q.w1h !== p.w1h || q.cr !== p.cr;
+        console.log(`  ${m.padEnd(21)} ${String(q.in).padStart(5)} ${String(q.out).padStart(7)} ${String(q.w5).padStart(9)} ${String(q.w1h).padStart(9)} ${String(q.cr).padStart(10)}${over ? '   <- overridden in config.json' : ''}`);
+      }
+      console.log('\n  fast mode (usage.speed == "fast") bills a different list where published: opus-5-5 8/40, opus-5 and 4.8 10/50.');
+      console.log('  inference_geo "us" is 1.1x on every category, and it stacks with fast mode.');
+      console.log('  Haiku 5.5 pays the higher row for the WHOLE request once prompt + cache tokens pass 100k.');
+      console.log('  Cache: 5m write 1.25x base input, 1h write 2x, hit 0.1x - except 0.05x on opus-5-5/sonnet-5-5.');
+      console.log(`\n  Override in ${CONFIG_PATH} -> "prices": {"<model id>": {...}} or {"<family>": {...}}.`);
+      console.log('  A model with no row is reported UNPRICED by `cla-gw cost`; it is never priced by guess.');
+      return;
+    }
+
 
     case 'add': {
       const label = argv[1];
@@ -391,7 +439,7 @@ Re-run with --yes if you really mean deletion.`);
 
     default:
       console.log('usage: cla-gw start | stop | status | health | check [labels] | doctor | activate [--legacy|--no-startup] | deactivate | reset-state | notify | ls | add <label> [--paste|--auto] | forget <label> --yes |');
-      console.log('       use <label>|none | enable <label> | disable <label> | email <label> <addr> | check [labels] | env | clear-env | statusline');
+      console.log('       use <label>|none | enable <label> | disable <label> | email <label> <addr> | check [labels] | cost [--days N] | prices | env | clear-env | statusline');
   }
 }
 
