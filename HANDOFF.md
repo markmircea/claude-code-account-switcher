@@ -218,6 +218,9 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   Tests: selection/sticky/quota_surface(39)/costing(39)/statusbar(26) all green. `quota_surface`'s fake
   upstream now emits a **real-shaped** usage object and asserts `$0.119517` — the fixture that would have
   caught the original bug.
+- **10-23 08:44 — RESTARTED as announced** (quiet gap 48 s, no holds since 04:44). Verified on one tiny
+  haiku request: the record now carries `s5h:"allowed" u5h:0.38 r5h:… s7d:"allowed" r7d:… consentUntil:null`
+  and `costUsd 0.000029`, and `cla-gw audit routing --hours 1` reports no violations.
 - **10-23 08:55 — routing made provable, and one real hole fixed. ⚠ A GATEWAY RESTART IS COMING** (the
   request record gains quota-snapshot fields, and records are written by `gw.mjs`). Quiet gap will be
   confirmed first.
