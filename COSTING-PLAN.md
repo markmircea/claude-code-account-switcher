@@ -136,15 +136,19 @@ the difference between an estimate and a fake number.
 
 ## 7. Order of work (each step is independently shippable)
 
-| # | Change | Files | Effort |
-|---|---|---|---|
-| **P0** | brace-balanced usage scan + nested-usage regression test from a real frame | `src/config.mjs`, new `src/test_costing.mjs` | ~40 lines |
-| **P0** | exact-model dated price table (fixes the 3.75x on the model in use) | `src/config.mjs`, `src/cli.mjs` | ~60 lines |
-| **P1** | coverage + `unpriced` warnings; `cla-gw cost` prints coverage; `cla-gw prices` | `src/config.mjs`, `src/cli.mjs`, `src/gw.mjs` | ~50 lines |
-| **P1** | cache 5m/1h split, fast-mode and `inference_geo` multipliers, web-search line item | `src/config.mjs` | ~40 lines |
-| **P1** | `request-id` dedup, `close`/`error` double-log guard, exclude `count_tokens` from cost | `src/gw.mjs` | ~25 lines |
-| **P2** | `status.cost` gains `byModel`/tokens/coverage/partial; hover layout above; stale-rates ⚠ | `src/gw.mjs`, `vscode/extension.js` | ~60 lines |
-| **P2** | `--backfill` from the log tail (records before capture worked are simply absent — say so, do not reconstruct) | `src/cli.mjs` | small |
+**Status as of 10-23 05:00: P0 shipped, and most of P1 came with it. Remaining: the differential probe
+against a real API key, `request-id` visibility for replays, the pre-fix backfill story, and keeping
+probe traffic out of the per-day sums.**
+
+| # | Change | Files | Effort | Status |
+|---|---|---|---|---|
+| **P0** | brace-balanced usage scan + nested-usage regression test from a real frame | `src/config.mjs`, `src/test_costing.mjs` | ~40 lines | **done** `ff088d6` |
+| **P0** | exact-model dated price table (fixes the 3.75x on the model in use) | `src/config.mjs`, `src/cli.mjs` | ~60 lines | **done** `31512fc` |
+| **P1** | coverage + `unpriced` warnings; `cla-gw cost` prints coverage; `cla-gw prices` | `src/config.mjs`, `src/cli.mjs`, `src/gw.mjs` | ~50 lines | **done** `31512fc` |
+| **P1** | cache 5m/1h split, fast-mode and `inference_geo` multipliers, web-search line item | `src/config.mjs` | ~40 lines | **done** `31512fc` |
+| **P1** | `request-id` dedup, `close`/`error` double-log guard, exclude `count_tokens` from cost | `src/gw.mjs` | ~25 lines | **partial** — double-log guard and `count_tokens` done; `request-id` dedup/visibility not |
+| **P2** | `status.cost` gains `byModel`/tokens/coverage/partial; hover layout above; stale-rates ⚠ | `src/gw.mjs`, `vscode/extension.js` | ~60 lines | **done** `1d56f5c` (extension 0.2.2) |
+| **P2** | `--backfill` from the log tail (records before capture worked are simply absent — say so, do not reconstruct) | `src/cli.mjs` | small | open |
 
 Board rules that apply when this is built: claim `src/config.mjs`, `src/gw.mjs`, `src/cli.mjs`,
 `vscode/extension.js` in HANDOFF first; **`gw.mjs` changes need a gateway restart — announce it**, since a
