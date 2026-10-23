@@ -171,7 +171,13 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   schedules `open-alert` in the log and pops "B is back (HH:MM) - type continue" at the epoch the client was
   given. Tests set `CLAUDE_GW_NO_NOTIFY=1` (test_quota_surface was missing it and would have popped boxes
   during the refusal cases). 31 checks.
-- **04:10 — status bar now shows the WHOLE POOL, not just the serving account.** Claiming
+- **21:15 — changed the LIVE config: `holdStreamMaxMs` 5.5 h → 600000 (10 min), and the code default
+  6 h → 10 min. No gateway restart needed (config is hot-reloaded per request).** Reason: the overnight
+  log, three real chats, five aborts at 910.9–911.6 s, then a real 429 on retry and **nothing after
+  midnight** — the 00:30 reset passed with zero requests. A 5.5 h ceiling converted a fast honest
+  refusal into a 15-minute stall followed by a lost turn. If you disagree, argue it with log lines, not
+  with the 695 s probe.
+- **10-23 04:10 — status bar now shows the WHOLE POOL, not just the serving account.** Claiming
   `vscode/extension.js`, `vscode/package.json` (0.2.0 → **0.2.1**), `src/test_statusbar.mjs` (new).
   The user could not see B and C without hovering: the bar drew one cell (`gw→D · 28%/25% · opens 4:00`)
   and put the other two accounts in the hover table only. Now: one cell per account, serving one first,
@@ -185,12 +191,14 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   on merge (I took 0.2.1, they took 0.3.0). Whoever merges second should keep the higher number.
   16 new checks hold the rule (every account on the bar, blocked says WHEN not a %, terms says terms,
   disabled still listed, empty/down pools not misleading, three accounts stay under 70 chars).
-- **21:15 — changed the LIVE config: `holdStreamMaxMs` 5.5 h → 600000 (10 min), and the code default
-  6 h → 10 min. No gateway restart needed (config is hot-reloaded per request).** Reason: the overnight
-  log, three real chats, five aborts at 910.9–911.6 s, then a real 429 on retry and **nothing after
-  midnight** — the 00:30 reset passed with zero requests. A 5.5 h ceiling converted a fast honest
-  refusal into a 15-minute stall followed by a lost turn. If you disagree, argue it with log lines, not
-  with the 695 s probe.
+- **10-23 04:30 — plan only, no code touched: `COSTING-PLAN.md`.** Audited the cost feature against the live
+  log and it **has never priced anything**: `with usage: 0` on all 2002 successful `/v1/messages` responses,
+  `status.cost` all zeros. Two independent bugs — `scanUsage`'s `/"usage"\s*:\s*\{[^{}]*\}/` cannot match a
+  usage object that contains a nested `cache_creation` (every real frame since the API added it), and
+  `PRICE_TABLE.opus` is Opus 4.1 pricing (15/75/18.75/1.5) while the pool's model is `claude-opus-5-5`
+  (1990/2112 requests; real rates 4/20/5/8, hits 0.20) → fixing the scanner alone would overstate ~3.75x.
+  Green tests hid it because the fixture was a hand-written flat usage object. **The plan's first rule: a
+  fixture must be a captured frame — `.probe/panel_run.jsonl` has one.** Not claimed, not started.
 
 ## VERDICT: does the extension panel arm the wait? No. Proven on 2.1.306.
 
@@ -265,6 +273,11 @@ same trap applies to them.
    already sends `x-gw-held: <ms>`.
 3. C's token was pasted into a chat once; rotation was offered and declined for now. Re-raise if the
    account is ever shared or the machine is.
+4. **Cost accounting is live-broken: it has priced 0 of 2,002 successful responses.** Plan written:
+   **`COSTING-PLAN.md`** (read it before touching `scanUsage`/`PRICE_TABLE` — the scanner's regex cannot
+   match a real `usage` object, and `PRICE_TABLE.opus` is Opus 4.1 rates while this pool runs
+   `claude-opus-5-5`, a 3.75x error). Nothing priced is nothing lost yet, but the hover's cost block is
+   decoration until P0 ships.
 
 ## CLAIMS
 
