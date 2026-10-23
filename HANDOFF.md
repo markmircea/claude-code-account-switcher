@@ -191,6 +191,11 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   on merge (I took 0.2.1, they took 0.3.0). Whoever merges second should keep the higher number.
   16 new checks hold the rule (every account on the bar, blocked says WHEN not a %, terms says terms,
   disabled still listed, empty/down pools not misleading, three accounts stay under 70 chars).
+- **10-23 04:15 — starting P0 of `COSTING-PLAN.md` (the scanner + the price table). ⚠ A GATEWAY RESTART
+  IS COMING** — `scanUsage` and `PRICE_TABLE` are imported when `gw.mjs` boots, so a `config.json`
+  hot-reload will not pick them up; the process has to restart. Before doing it I will check the log for a
+  quiet gap (last request 4:12:19, no holds since 20:40) so nobody's turn is cut. Expect ~1 s of refused
+  connections; anything mid-stream dies, and a panel chat will just retry.
 - **10-23 04:30 — plan only, no code touched: `COSTING-PLAN.md`.** Audited the cost feature against the live
   log and it **has never priced anything**: `with usage: 0` on all 2002 successful `/v1/messages` responses,
   `status.cost` all zeros. Two independent bugs — `scanUsage`'s `/"usage"\s*:\s*\{[^{}]*\}/` cannot match a
@@ -291,4 +296,6 @@ same trap applies to them.
 | `src/probe_upstream.mjs`, `src/probe_long_hold.mjs` | pi session | 19:40 | released — committed; harness is zero-quota and never touches live config |
 | `src/preflight.mjs` (new), `src/add.mjs`, live `config.json` (D disabled) | pi session (second window) | 12:25 | released — committed; `cla-gw check` added, 36 checks green, D disabled not deleted |
 | `src/vault.mjs`, `src/notify.mjs`, `src/activate.mjs`, `src/cli.mjs`, `src/add.mjs`, `vscode/` (Linux port: platform branches only, Windows paths unchanged) | Claude (linux-port session, worktree `../claude-gw-linux`) | 10-23 00:40 | CLAIMED |
+| `src/config.mjs` (brace-balanced `scanUsage`, dated exact-model `PRICE_TABLE`, `usageCost`), `src/gw.mjs` (unpriced/coverage handling), `src/cli.mjs` (`cost`, `prices`), `src/test_costing.mjs` (new) — P0 of `COSTING-PLAN.md` | pi session (this board's author) | 10-23 04:15 | **CLAIMED** — ⚠ **a gateway RESTART is coming** when these land (`scanUsage`/`PRICE_TABLE` are imported at boot, so `config.json` hot-reload does NOT pick them up). It will cut any in-flight held stream and any armed wait. Will re-check for a quiet gap first. |
+| `vscode/extension.js` (hover: coverage, unpriced, per-model, `≥` floor), `vscode/package.json` (→ 0.2.2) | pi session | 10-23 04:15 | CLAIMED — still overlaps the linux-port `vscode/` claim at `DIR`/version only |
 | `vscode/extension.js` (`render()` bar only), `vscode/package.json` (0.2.1), `src/test_statusbar.mjs` (new), `HANDOFF.md` | pi session (this board's author) | 10-23 04:05 | released — committed; overlaps the linux-port `vscode/` claim at the `DIR`/version lines only |
