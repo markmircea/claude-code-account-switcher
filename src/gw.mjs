@@ -32,7 +32,7 @@ const stats = {
   // Coverage: how many costable responses were served vs how many actually produced a usage object.
   // Without this, a capture bug is indistinguishable from a quiet day - which is exactly how the last
   // one survived (0 of 2,002 priced, 38 green tests).
-  servedCostable: 0, pricedResponses: 0, partialResponses: 0,
+  servedCostable: 0, pricedResponses: 0, partialResponses: 0, blindResponses: 0,
   unpriced: {}, unpricedTokens: {},
   errors: 0, recent: [],
 };
@@ -52,7 +52,13 @@ try {
     try { l = JSON.parse(line); } catch { continue; }
     if (!l) continue;
     if (l.usageMiss) { if (l.path === '/v1/messages' && l.status < 400) stats.servedCostable++; continue; }
-    if (!l.usage) continue;
+    // Neither a usage object nor a usageMiss marker: this record predates token capture. Folding it into
+    // the denominator would make a ten-day capture failure look like a quiet week; dropping it silently
+    // makes today's total look complete when it is a floor. Count it, name it in the hover.
+    if (!l.usage) {
+      if (l.path === '/v1/messages' && l.status < 400) stats.blindResponses++;
+      continue;
+    }
     if (l.usageUncosted) continue;                    // count_tokens: usage, but nothing billed
     if (l.path === '/v1/messages') stats.servedCostable++;
     if (typeof l.costUsd !== 'number') {
@@ -248,7 +254,8 @@ function writeStatus(cfg, force = false) {
       // has to be able to say how much of the traffic it did NOT price.
       cost: { todayUsd: stats.costByDay[dayKey()] || 0, totalUsd: stats.costUsd,
         byDay: stats.costByDay, byAccount: stats.byAccountCost, byModel: stats.costByModel,
-        coverage: { priced: stats.pricedResponses, served: stats.servedCostable, partial: stats.partialResponses },
+        coverage: { priced: stats.pricedResponses, served: stats.servedCostable, partial: stats.partialResponses,
+                    blind: stats.blindResponses },
         unpriced: stats.unpriced, unpricedTokens: stats.unpricedTokens,
         pricesAsOf: PRICES_AS_OF, rates: ratesInPlay(cfg, Object.keys(stats.costByModel)) },
       opening: poolReopening(cfg, accountState, now),

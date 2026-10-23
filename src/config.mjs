@@ -491,6 +491,35 @@ export function ratesInPlay(cfg, seenModels = []) {
   });
 }
 
+// Split a window of log records into what the cost total actually means. Pure, so `cla-gw cost` and the
+// tests read the same rules.
+//
+// The distinction that matters: a served response with NO usage object and NO usageMiss marker was
+// written by a gateway that predates capture (capture went live 2026-10-23 04:44). Counting those in the
+// coverage denominator would turn "the scanner was broken for ten days" into a healthy-looking 15%, and
+// hiding them entirely (which the first version did) makes today's total look complete when it is a
+// floor. So they are counted separately, reported by name, and push the printed total to `>=`.
+export function classifyCostRows(rows) {
+  const served = rows.filter((l) => l.path === '/v1/messages' && l.status < 400);
+  const costable = served.filter((l) => l.usage || l.usageMiss);
+  const blind = served.filter((l) => !l.usage && !l.usageMiss);
+  const priced = costable.filter((l) => typeof l.costUsd === 'number');
+  const unpriced = new Map();
+  for (const l of costable) if (l.unpriced) unpriced.set(l.unpriced, (unpriced.get(l.unpriced) || 0) + 1);
+  // When the blind spot exists, say where capture began rather than how much history is missing: one
+  // date is actionable, a count of old records is not.
+  const captureFrom = costable.reduce((m, l) => (m === null || l.ts < m ? l.ts : m), null);
+  return {
+    served, costable, priced, blind, unpriced,
+    missed: costable.filter((l) => l.usageMiss),
+    partial: costable.filter((l) => l.usagePartial),
+    captureFrom,
+    // The total is a floor if anything in the window went unpriced: old records, a cut stream, or a
+    // model with no rate row. Honest `>=` beats a precise number that is quietly short.
+    floor: blind.length > 0 || costable.some((l) => l.usagePartial || l.unpriced),
+  };
+}
+
 export function newUsage() {
   const u = { in: 0, out: 0, cw: 0, cr: 0, w5: 0, w1h: 0, think: 0, search: 0, fetch: 0 };
   // Non-enumerable on purpose: `rec.usage = usage` goes straight into the log, and the rolling carry

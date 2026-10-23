@@ -16,7 +16,7 @@ import { addAccount } from './add.mjs';
 import { vaultLs, vaultRm } from './vault.mjs';
 import { activate, deactivate, doctor, runWithoutGateway } from './activate.mjs';
 import { preflightAccount } from './preflight.mjs';
-import { priceFor, familyOf, PRICES, PRICES_AS_OF, ratesInPlay, WEB_SEARCH_USD_PER_REQUEST } from './config.mjs';
+import { priceFor, familyOf, PRICES, PRICES_AS_OF, ratesInPlay, WEB_SEARCH_USD_PER_REQUEST, classifyCostRows } from './config.mjs';
 
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
 const argv = process.argv.slice(2);
@@ -258,15 +258,12 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
           .map((s) => { try { return JSON.parse(s); } catch { return null; } })
           .filter((l) => l && l.ts >= since);
       } catch { console.log(`no log yet at ${LOG_PATH}`); return; }
-      // Coverage comes from the records this version writes: a served inference response either produced
-      // a usage object or produced a `usageMiss` marker. Records from before capture worked have neither,
-      // and counting those in the denominator would report a capture failure as a quiet week.
-      const costable = rows.filter((l) => l.path === '/v1/messages' && l.status < 400 && (l.usage || l.usageMiss));
-      const missed = costable.filter((l) => l.usageMiss);
-      const partial = costable.filter((l) => l.usagePartial);
-      const unpriced = new Map();
-      for (const l of costable) if (l.unpriced) unpriced.set(l.unpriced, (unpriced.get(l.unpriced) || 0) + 1);
-      rows = costable.filter((l) => typeof l.costUsd === 'number');
+      // Coverage rules live in config.mjs so `cla-gw cost`, the hover and the tests agree. A served
+      // response either carried a usage object, or carries a usageMiss marker, or predates capture — and
+      // the third case must be named, not folded into the denominator or dropped.
+      const cls = classifyCostRows(rows);
+      const { costable, missed, partial, unpriced, blind } = cls;
+      rows = cls.priced;
       if (!costable.length) {
         console.log(`no token usage recorded in the last ${days} day(s).`);
         console.log('usage is captured from responses the gateway serves, so this needs traffic AND a');
@@ -293,7 +290,7 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       const total = [...byModel.values()].reduce((a, t) => a + t.usd, 0);
       // A stream that carried the input side but whose final output count never arrived makes the total a
       // floor. Say that instead of presenting a guess as a figure.
-      const floor = partial.length ? '>=' : '';
+      const floor = cls.floor ? '>=' : '';
       console.log(`API-equivalent cost for the last ${days} day(s): ${rows.length} priced responses`
         + (partial.length ? `, ${partial.length} partial (total is a FLOOR)` : '') + '\n');
       console.log('  model                     reqs    input   output   cache-w   cache-r  search  list price');
@@ -309,6 +306,12 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       // how much traffic was NOT priced is part of what the number means.
       console.log(`\n  coverage:   ${rows.length} priced of ${costable.length} costable responses`
         + ` (${missed.length} served with no usage object${partial.length ? `, ${partial.length} partial` : ''})`);
+      if (blind.length) {
+        console.log(`  blind spot: ${blind.length} served response(s) in this window predate token capture`
+          + ` (capture began ${cls.captureFrom ? new Date(cls.captureFrom).toLocaleString() : 'unknown'})`);
+        console.log(`              they are counted nowhere, so the total is what capture SAW, not what the`
+          + ` window spent. Not\n              reconstructable: those responses were never recorded.`);
+      }
       if (unpriced.size) {
         console.log(`  UNPRICED:   ${[...unpriced.entries()].map(([m, n]) => `${m} x${n}`).join(', ')}`);
         console.log(`              no row in the price table, so their tokens are counted but not priced:`);

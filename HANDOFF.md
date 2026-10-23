@@ -218,6 +218,20 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   Tests: selection/sticky/quota_surface(39)/costing(39)/statusbar(26) all green. `quota_surface`'s fake
   upstream now emits a **real-shaped** usage object and asserts `$0.119517` — the fixture that would have
   caught the original bug.
+- **10-23 08:30 — cost totals now admit their blind spot. ⚠ A GATEWAY RESTART IS COMING** (the counter is
+  in `gw.mjs`'s boot priming, which only runs at start). Reason: `cla-gw cost` printed "31 priced of 31
+  costable" for the last day and looked fully covered, while the same window actually holds **1,171**
+  served responses — 1,140 of them were written before capture went live at 04:30 and carry neither a
+  `usage` object nor a `usageMiss` marker, so they were invisible in every denominator. Not a capture
+  failure, but indistinguishable from one, and it made a floor look like an exact total.
+  Now: `classifyCostRows()` in `config.mjs` is the single place that decides what a total means — served /
+  costable / priced / missed / partial / **blind** / unpriced — and `cla-gw cost`, `status.json ->
+  cost.coverage.blind` and the hover all read it. The total prints `>=` whenever anything went unpriced
+  (blind, cut stream, or an unpriced model), the command names the blind spot with the date capture begins
+  from ("1,140 served responses predate token capture, capture began 10/23 04:30"), and the bar's cost cell
+  switches from `≈` to `≥`. `cost --days 1` now reads `total at list: >=$7.15` — the honest reading of a
+  day we only started metering at 04:30. 8 new checks in `test_costing.mjs` (47), 4 in `test_statusbar.mjs`
+  (30). Extension **0.2.3** packed + installed; Reload Window to see it.
 - **10-23 04:50 — extension 0.2.2 installed (Reload Window needed): the hover's copied rate table is gone.**
   It used to keep its own `PRICE_TABLE` and after the gateway moved to per-model rates it would have quoted
   opus at 15/75 forever — a copy that drifts. The rates now come from the gateway (`status.json ->

@@ -148,7 +148,18 @@ probe traffic out of the per-day sums.**
 | **P1** | cache 5m/1h split, fast-mode and `inference_geo` multipliers, web-search line item | `src/config.mjs` | ~40 lines | **done** `31512fc` |
 | **P1** | `request-id` dedup, `close`/`error` double-log guard, exclude `count_tokens` from cost | `src/gw.mjs` | ~25 lines | **partial** — double-log guard and `count_tokens` done; `request-id` dedup/visibility not |
 | **P2** | `status.cost` gains `byModel`/tokens/coverage/partial; hover layout above; stale-rates ⚠ | `src/gw.mjs`, `vscode/extension.js` | ~60 lines | **done** `1d56f5c` (extension 0.2.2) |
-| **P2** | `--backfill` from the log tail (records before capture worked are simply absent — say so, do not reconstruct) | `src/cli.mjs` | small | open |
+| **P2** | `--backfill` from the log tail (records before capture worked are simply absent — say so, do not reconstruct) | `src/cli.mjs` | small |
+
+**Shipped 10-23 08:30 (found while auditing the shipped P0/P1):** `cla-gw cost --days 1` reported "31 priced
+of 31 costable" — fully covered — for a window holding **1,171** served responses. 1,140 of them predate
+capture (they carry neither `usage` nor `usageMiss`) and were missing from every denominator, so a floor was
+printing as an exact total. Now `classifyCostRows()` in `config.mjs` is the one place that decides what a
+total means (served / costable / priced / missed / partial / **blind** / unpriced); `cla-gw cost` names the
+blind spot and the date capture begins from, `status.json -> cost.coverage.blind` carries it, and the total
+prints `>=` when anything went unpriced — blind, a cut stream, or an unpriced model. `cost --days 1` now
+reads `total at list: >=$7.15`, which is the honest reading of a day metered only from 04:30. This makes the
+`--backfill` row above unnecessary as a *feature*: the answer is that the history cannot be reconstructed,
+and the tool now says so in three places instead of leaving the reader to guess. open |
 
 Board rules that apply when this is built: claim `src/config.mjs`, `src/gw.mjs`, `src/cli.mjs`,
 `vscode/extension.js` in HANDOFF first; **`gw.mjs` changes need a gateway restart — announce it**, since a

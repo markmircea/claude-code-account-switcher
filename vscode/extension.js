@@ -117,7 +117,7 @@ function render(cfg, state, status, up, now = Date.now()) {
   if (!cells.length) cells.push('none enabled');
   if (cost && cost.todayUsd >= COST_BAR_MIN_USD) {
     // `>=` when some streams were cut off before their final output count arrived: the total is a floor.
-    cells.push(`${(cost.coverage && cost.coverage.partial) ? '≥' : '≈'}${money(cost.todayUsd)} api`);
+    cells.push(`${(cost.coverage && (cost.coverage.partial || cost.coverage.blind)) ? '≥' : '≈'}${money(cost.todayUsd)} api`);
   }
   const text = `$(pulse) gw: ${cells.join(' · ')}`;
 
@@ -144,15 +144,21 @@ function render(cfg, state, status, up, now = Date.now()) {
   ];
   if (cost && ((cost.coverage && cost.coverage.priced) || cost.todayUsd)) {
     const cov = cost.coverage || {};
-    // A stream cut off before its final output count arrived is priced from what did arrive, so the
-    // total is a floor. Showing "=" there would be a claim the data does not support.
-    const floor = cov.partial ? '>=' : '';
+    // A stream cut off before its final output count arrived is priced from what did arrive, and a
+    // response recorded before token capture existed is priced at nothing at all. Either way the total is
+    // a floor. Showing "=" there would be a claim the data does not support.
+    const floor = (cov.partial || cov.blind) ? '>=' : '';
     lines.push(`**Cost at API list prices** — what a metered key would have billed for the same traffic`,
       '',
       `| today | this gateway run | by account |`,
       `|---|---|---|`,
       `| **${floor}${money(cost.todayUsd)}** | ${floor}${money(cost.totalUsd)} | ${Object.entries(cost.byAccount || {}).map(([a, v]) => `${a} ${money(v)}`).join(' · ') || '—'} |`,
       '');
+    if (cov.blind) {
+      lines.push(`Blind spot: **${cov.blind}** served response(s) were recorded before token capture existed,`,
+        'so the day is a floor, not the whole window. Those responses cannot be reconstructed — they were',
+        'never recorded. `cla-gw cost` prints the date capture begins from.', '');
+    }
     const models = Object.entries(cost.byModel || {}).sort((a, b) => b[1].usd - a[1].usd);
     if (models.length) {
       lines.push('| model | reqs | input | output | cache-w | cache-r | searches | cost |',

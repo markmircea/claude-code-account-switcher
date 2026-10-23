@@ -115,5 +115,18 @@ ok('gateway down beats everything', /claude-gw DOWN/.test(ext._render(cfg, state
 const three = ext._render({ ...cfg, accounts: cfg.accounts.slice(0, 3) }, state, status, true, NOW).text;
 ok('three-account bar stays under 70 chars', three.length < 70, `${three.length}: ${three}`);
 
+// A day that contains records from before token capture existed is a FLOOR, not an exact total. The bar
+// has to say so with ≥ and the hover has to name the blind spot; a precise-looking number that is quietly
+// missing two days of history is worse than an obvious approximation.
+const blindCost = { todayUsd: 3.0, totalUsd: 9.0, byAccount: {}, byModel: {},
+  coverage: { priced: 4, served: 4, partial: 0, blind: 137 } };
+const b1 = ext._render(cfg, state, { cost: blindCost }, true, NOW);
+ok('pre-capture records force the bar to a floor marker', /≥\$3\.00 api/.test(b1.text), b1.text);
+ok('the hover names the blind spot', /Blind spot: \*\*137\*\*/.test(b1.tooltip));
+const b2 = ext._render(cfg, state, { cost: { ...blindCost, coverage: { priced: 4, served: 5, partial: 1, blind: 0 } } }, true, NOW);
+ok('a stream cut off mid-output also forces the floor marker', /≥\$3\.00 api/.test(b2.text), b2.text);
+const b3 = ext._render(cfg, state, { cost: { ...blindCost, coverage: { priced: 4, served: 4, partial: 0, blind: 0 } } }, true, NOW);
+ok('a fully covered day prints without the marker', /≈\$3\.00 api/.test(b3.text), b3.text);
+
 console.log(fail ? `\n${fail} FAILED` : '\nstatus bar shows the whole pool');
 process.exit(fail ? 1 : 0);

@@ -15,7 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { newUsage, scanUsage, usageCost, priceFor, ratesInPlay, PRICES_AS_OF } from './config.mjs';
+import { newUsage, scanUsage, usageCost, priceFor, ratesInPlay, PRICES_AS_OF, classifyCostRows } from './config.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 let fail = 0;
@@ -156,6 +156,34 @@ ok('ratesInPlay names only the models actually seen',
   ratesInPlay({}, ['claude-opus-5-5', 'claude-haiku-4-5']).map((r) => r.model).join(',') === 'claude-opus-5-5,claude-haiku-4-5',
   ratesInPlay({}, ['claude-opus-5-5', 'claude-haiku-4-5']).map((r) => r.model).join(','));
 ok('the table carries its date, because rates move', /^\d{4}-\d{2}-\d{2}$/.test(PRICES_AS_OF), PRICES_AS_OF);
+
+// classifyCostRows is the honesty layer of `cla-gw cost` / the hover: it decides what a total means.
+// The rule that matters: a served response with neither `usage` nor `usageMiss` was written before
+// capture existed. Counting it in the denominator turns a ten-day capture failure into a healthy-looking
+// 15%; dropping it makes the day look complete. So it is counted apart, and the total becomes `>=`.
+const T = 1_800_000_000_000;
+const lrows = [
+  { path: '/v1/messages', status: 200, ts: T - 3000 },                                     // pre-capture
+  { path: '/v1/messages', status: 200, ts: T - 2000, usage: newUsage(), costUsd: 1.0 },     // priced
+  { path: '/v1/messages', status: 200, ts: T - 1000, usageMiss: 'no-usage-object' },        // seen, missed
+  { path: '/v1/messages', status: 200, ts: T, usage: newUsage(), usagePartial: 1, costUsd: 0.5 },
+  { path: '/v1/messages', status: 429, ts: T },                                            // refused: bills nothing
+  { path: '/v1/messages/count_tokens', status: 200, ts: T, usage: newUsage() },            // free: never costable
+  { path: '/v1/messages', status: 200, ts: T, usage: newUsage(), unpriced: 'claude-opus-6-0' },
+];
+const cls = classifyCostRows(lrows);
+ok('pre-capture records are a named blind spot, not coverage', cls.blind.length === 1, `blind=${cls.blind.length}`);
+ok('a refused response is not billable traffic', cls.served.length === 5 && !cls.served.some((l) => l.status === 429),
+  `served=${cls.served.length}`);
+ok('count_tokens is never costable', !cls.costable.some((l) => l.path.includes('count_tokens')), `costable=${cls.costable.length}`);
+ok('a served response that produced no usage still counts in coverage',
+  cls.costable.length === 4 && cls.missed.length === 1, `costable=${cls.costable.length} missed=${cls.missed.length}`);
+ok('captureFrom gives the date capture begins from, not a count of lost history',
+  cls.captureFrom === T - 2000, String(cls.captureFrom));
+ok('partial or unpriced or blind => the printed total must carry a floor marker', cls.floor === true);
+ok('a fully covered window prints without the marker', classifyCostRows([lrows[1]]).floor === false);
+ok('unpriced models are listed by model with a count', cls.unpriced.get('claude-opus-6-0') === 1,
+  JSON.stringify([...cls.unpriced]));
 
 console.log(fail ? `\n${fail} FAILED` : '\ntoken capture verified against captured traffic');
 process.exit(fail ? 1 : 0);
