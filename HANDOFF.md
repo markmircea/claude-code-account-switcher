@@ -17,9 +17,9 @@ other. The rules are cheap; follow them.
    somebody's probe is live — do not touch `upstream`, and do not delete that snapshot.
 5. Before and after any change: `node src/test_selection.mjs && node src/test_sticky.mjs &&
    node src/test_routing_rules.mjs && node src/test_quota_surface.mjs` (38 checks in the last one)
-   `&& node src/test_costing.mjs && node src/test_statusbar.mjs && node src/test_config_safety.mjs`, then
-   **`cla-gw audit routing`** (it judges real traffic, so it is the check that catches a change which unit
-   tests cannot see). Commit small.
+   `&& node src/test_costing.mjs && node src/test_statusbar.mjs && node src/test_config_safety.mjs
+   && node src/test_switch_cli.mjs`, then **`cla-gw audit routing`** (it judges real traffic, so it is the
+   check that catches a change which unit tests cannot see). Commit small.
 6. `.probe/` is gitignored scratch: stand-in control/log, throwaway launchers, watcher output. Safe
    to read, safe to delete (except while someone's probe is live).
 
@@ -219,6 +219,20 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   Tests: selection/sticky/quota_surface(39)/costing(39)/statusbar(26) all green. `quota_surface`'s fake
   upstream now emits a **real-shaped** usage object and asserts `$0.119517` — the fixture that would have
   caught the original bug.
+- **10-23 09:50 — `/switch` reaches every account, not just the one in the example** (`src/cli.mjs`,
+  `commands/switch.md`, new `src/test_switch_cli.mjs` — 15 checks). The command worked for all labels, but
+  its description only ever showed `/switch b`, so it read as a one-account tool. Now:
+  `switch <label>` (case-insensitive), **`switch <number>`** matching the row number the listing prints,
+  `switch next`, `switch off`; the listing numbers its rows so the number is something you can see before
+  you type it. Reinstalled into `~/.claude/commands/switch.md` (the installer refuses to overwrite a file
+  that differs, so the old copy was removed first — it was ours).
+  `test_switch_cli.mjs` pins the contract down against a scratch `CLAUDE_GW_DATA_DIR` copy, never the live
+  pin: every enabled account reachable by label and by number; a **disabled** account still listed and
+  refused with `cla-gw enable D` rather than "no such account" (and not pinned); an out-of-range number
+  refuses instead of wrapping; `next` never stays on the serving account; pinning into a limited account
+  warns with the reopen time and says how to undo it. One check failed first because the fixture had three
+  accounts and the message was right — the assertion was the bug, not the code.
+  Live state right now: the user has pinned **C** themselves via /switch (last response 200) — left as-is.
 - **10-23 09:35 — `/switch` inside Claude Code, and the config write made safe for it.** Files: new
   `commands/switch.md`, `src/cli.mjs` (`install-slash`), `src/config.mjs` (atomic save, tolerant load), new
   `src/test_config_safety.mjs` (5 checks).

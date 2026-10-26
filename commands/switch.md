@@ -1,5 +1,5 @@
 ---
-description: Choose which claude-gw pool account serves this chat. /switch (list) · /switch b · /switch next · /switch off
+description: Switch which claude-gw pool account serves this chat — /switch (list) · /switch b · /switch 2 · /switch next · /switch off. Any account in the pool, by label or by its number in the list.
 allowed-tools: Bash(cla-gw switch:*)
 disable-model-invocation: true
 ---
@@ -8,6 +8,11 @@ disable-model-invocation: true
 
 The block above is the gateway's own output, produced before this message was written. Do not re-run the
 command, and do not repeat any number that is not in that block.
+
+**Every account in the pool is reachable** — by its label (case-insensitive) or by the row number the listing
+shows (`/switch 2`). `/switch next` moves to the next account that is open, `/switch off` returns control to
+the automatic rules. If the user asks for an account that does not appear in that listing, do not guess or
+substitute another one: say which labels the listing shows and ask which they meant.
 
 Answer in at most two lines:
 

@@ -423,7 +423,8 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
     case 'switch': {
       // Manual account choice, one hand. Wraps the `use` pin with the state you need to choose well.
       //   cla-gw switch          where are we, what is available, what to type next
-      //   cla-gw switch C        pin to C
+      //   cla-gw switch C        pin to C (any label, case-insensitive)
+      //   cla-gw switch 2        pin the second account in the list - the number is the one the listing shows
       //   cla-gw switch next     move to the next account that is actually open
       //   cla-gw switch off      stop pinning; the rules decide again
       // No restart: config.json is re-read per request. Applies to the NEXT request of every chat, and an
@@ -469,17 +470,17 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
           return;
         }
         console.log(`serving now: ${serving ? serving.label : '(nothing has served yet)'}   pin: ${cfg.active ?? '(none - automatic)'}\n`);
-        for (const r of rows) {
-          console.log(`  ${r.pinned ? '▶' : ' '} ${r.label}  ${r.serving ? 'serving  ' : '         '}` +
+        for (const [i, r] of rows.entries()) {
+          console.log(`  ${i + 1}${r.pinned ? '▶' : ' '} ${r.label}  ${r.serving ? 'serving  ' : '         '}` +
             `${r.enabled ? '' : 'DISABLED  '}${r.windows}` +
             (r.blocked.length
               ? `   BLOCKED: ${r.blocked.map((b) => b.win).join('+')} until ${new Date(r.readyAt).toLocaleString()}`
               : '   not blocked') +
             `   [${r.last}]`);
         }
-        console.log('\n  cla-gw switch <label>   pin one (applies on the next request, no restart)');
-        console.log('  cla-gw switch next      the next account that is open right now');
-        console.log('  cla-gw switch off       back to automatic (stays on one account until a window fills)');
+        console.log('\n  cla-gw switch <label|number>   pin one (applies on the next request, no restart)');
+        console.log('  cla-gw switch next           the next account that is open right now');
+        console.log('  cla-gw switch off            back to automatic (stays on one account until a window fills)');
         console.log('\n  a live reply is not moved - it finishes on the account it started on, and the first');
         console.log('  request on a new account rebuilds the prompt cache (slower, and those tokens are paid)');
         return;
@@ -490,6 +491,10 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
         return;
       }
       let target = rows.find((r) => r.label.toLowerCase() === arg);
+      if (!target && /^[0-9]+$/.test(arg)) target = rows[Number(arg) - 1];
+      if (!target && /^[0-9]+$/.test(arg)) {
+        console.log(`there are only ${rows.length} accounts, so ${arg} is not one of them.`); return;
+      }
       if (arg === 'next') {
         // Prefer an account that is genuinely open, and among those the one with the most headroom left.
         const open = rows.filter((r) => r.enabled && !r.blocked.length && r.label !== serving?.label)
@@ -600,7 +605,7 @@ Re-run with --yes if you really mean deletion.`);
 
     default:
       console.log('usage: cla-gw start | stop | status | health | check [labels] | doctor | activate [--legacy|--no-startup] | deactivate | reset-state | notify | ls | add <label> [--paste|--auto] | forget <label> --yes |');
-      console.log('       switch [label|next|off]  (manual account choice: no args = the pool + what to type); install-slash [name]  (put /switch into Claude Code)');
+      console.log('       switch [label|number|next|off]  (manual account choice: no args = the pool + what to type); install-slash [name]  (put /switch into Claude Code)');
       console.log('       use <label>|none | enable <label> | disable <label> | email <label> <addr> | check [labels] | cost [--days N] | prices | env | clear-env | statusline');
   }
 }
