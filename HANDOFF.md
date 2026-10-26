@@ -219,6 +219,18 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   Tests: selection/sticky/quota_surface(39)/costing(39)/statusbar(26) all green. `quota_surface`'s fake
   upstream now emits a **real-shaped** usage object and asserts `$0.119517` — the fixture that would have
   caught the original bug.
+- **10-23 09:58 — B taken OUT OF ROTATION** (`cla-gw disable B`; live state, not a repo change). It answers
+  403 with `overageDisabledReason: org_level_disabled` and the user reads it as a subscription paused for
+  non-payment. Rotation is now **C, D**; C is pinned by the user and serving (last response 200). B's vault
+  entry and token are untouched — `cla-gw enable B` puts it straight back, hot reload, no restart. Note the
+  safety property from the dead-pin fix: if the pin had been left on B, disabling it makes the pin count as
+  dead and routing falls through to the normal pool rules with a warning, so a disabled account can never
+  strand a chat on a pin.
+  **OPEN WORK this exposed:** `status.json` is only rewritten when a request is served (no periodic writer),
+  so after `disable`/`enable`/`switch` the VS Code bar keeps showing the OLD pool until the next chat request
+  — observed: config rotation C,D while status.json still said pool B,C,D, disabled []. Low severity, self-
+  healing, but it is exactly the kind of "the bar disagrees with reality" confusion this project keeps
+  paying for. Fix is a periodic `writeStatus` in `gw.mjs` (needs a restart, so announce first).
 - **10-23 09:50 — `/switch` reaches every account, not just the one in the example** (`src/cli.mjs`,
   `commands/switch.md`, new `src/test_switch_cli.mjs` — 15 checks). The command worked for all labels, but
   its description only ever showed `/switch b`, so it read as a one-account tool. Now:
