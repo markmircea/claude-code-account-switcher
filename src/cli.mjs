@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { ensureConfig, loadConfig, saveConfig, pool, availability, poolReopening, PID_PATH, CONFIG_PATH, LOG_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState } from './config.mjs';
+import { ensureConfig, loadConfig, saveConfig, pool, availability, poolReopening, HOME, PID_PATH, CONFIG_PATH, LOG_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState } from './config.mjs';
 import { resolveBearer, describeIdentity } from './creds.mjs';
 import { addAccount } from './add.mjs';
 import { vaultLs, vaultRm } from './vault.mjs';
@@ -381,6 +381,37 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       return;
     }
 
+    case 'install-slash': {
+      // /switch typed inside Claude Code. Any ~/.claude/commands/<name>.md becomes /<name>, and a
+      // !`...` line in that file is executed by the harness BEFORE the model reads the prompt - so the
+      // account change itself is deterministic shell, and the model is only asked to read the result.
+      // disable-model-invocation in the file means the model cannot decide to switch accounts by itself.
+      const name = argv[1] || 'switch';
+      if (!/^[a-z][a-z-]*$/.test(name)) { console.log('command names are lowercase letters and dashes'); return; }
+      const file = path.join(HERE, '..', 'commands', `${name}.md`);
+      if (!fs.existsSync(file)) { console.log(`no such command file: ${file}`); return; }
+      const dir = path.join(HOME, '.claude', 'commands');
+      fs.mkdirSync(dir, { recursive: true });
+      const dst = path.join(dir, `${name}.md`);
+      const body = fs.readFileSync(file, 'utf8');
+      if (fs.existsSync(dst) && fs.readFileSync(dst, 'utf8') === body) {
+        console.log(`already installed and identical: ${dst}`);
+        return;
+      }
+      if (fs.existsSync(dst)) {
+        console.log(`${dst} exists and differs from ${file}.`);
+        console.log('Not overwritten - it may be yours. Diff them, then delete it and re-run if you want ours.');
+        return;
+      }
+      fs.copyFileSync(file, dst);
+      console.log(`installed /${name} -> ${dst}`);
+      console.log('A session that is already running may need restarting to list it.');
+      console.log('The first use asks to allow Bash(cla-gw switch:*): a prefix allow for one command, and the');
+      console.log('only thing reachable through it writes config.json (the pin). It cannot enable, disable or');
+      console.log('forget an account.');
+      return;
+    }
+
     case 'statusline': {
       const self = path.join(HERE, 'statusline.mjs').replace(/\\/g, '/');
       console.log('# Add to ~/.claude/settings.json (top-level key). I have not edited that file for you.');
@@ -569,7 +600,7 @@ Re-run with --yes if you really mean deletion.`);
 
     default:
       console.log('usage: cla-gw start | stop | status | health | check [labels] | doctor | activate [--legacy|--no-startup] | deactivate | reset-state | notify | ls | add <label> [--paste|--auto] | forget <label> --yes |');
-      console.log('       switch [label|next|off]  (manual account choice: no args = the pool + what to type)');
+      console.log('       switch [label|next|off]  (manual account choice: no args = the pool + what to type); install-slash [name]  (put /switch into Claude Code)');
       console.log('       use <label>|none | enable <label> | disable <label> | email <label> <addr> | check [labels] | cost [--days N] | prices | env | clear-env | statusline');
   }
 }

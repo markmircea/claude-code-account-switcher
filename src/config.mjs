@@ -114,7 +114,26 @@ let cache = { mtimeMs: 0, cfg: null };
 export function loadConfig() {
   const st = fs.statSync(CONFIG_PATH);
   if (cache.cfg && cache.cfg.__mtime === st.mtimeMs) return cache.cfg;
-  const cfg = parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  let cfg;
+  try {
+    cfg = parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  } catch (e) {
+    // config.json is rewritten while the gateway is serving (that is what `cla-gw switch` and
+    // `cla-gw use` do, now also from inside a chat via /switch). saveConfig writes to a temp file and
+    // renames, which makes a torn read very unlikely - but "very unlikely" and "every request fails at
+    // once" is a bad trade. Retry once, then keep serving on the last config that parsed.
+    let again = null;
+    const t = Date.now(); while (Date.now() - t < 5) { /* 5 ms: error path only */ }
+    try { again = parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch { /* fall through */ }
+    if (!again) {
+      if (cache.cfg) {
+        console.error(`config.json unreadable (${e.message}); continuing on the last good config`);
+        return cache.cfg;
+      }
+      throw e;
+    }
+    cfg = again;
+  }
   cfg.__mtime = st.mtimeMs;
   cache = { mtimeMs: st.mtimeMs, cfg };
   return cfg;
@@ -123,7 +142,12 @@ export function loadConfig() {
 export function saveConfig(cfg) {
   const out = { ...cfg };
   delete out.__mtime;
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(out, null, 2), { mode: 0o600 });
+  // Atomic on purpose: the gateway re-reads config.json per request, so a reader must never see a half
+  // file. writeFileSync alone can expose a partially-written file, and a half config.json parses to
+  // nothing - which would take the whole pool down for one request.
+  const tmp = `${CONFIG_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(out, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, CONFIG_PATH);
   cache = { mtimeMs: 0, cfg: null }; // force reload
   return out;
 }

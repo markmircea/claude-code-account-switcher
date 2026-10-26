@@ -17,8 +17,9 @@ other. The rules are cheap; follow them.
    somebody's probe is live — do not touch `upstream`, and do not delete that snapshot.
 5. Before and after any change: `node src/test_selection.mjs && node src/test_sticky.mjs &&
    node src/test_routing_rules.mjs && node src/test_quota_surface.mjs` (38 checks in the last one)
-   `&& node src/test_costing.mjs && node src/test_statusbar.mjs`, then **`cla-gw audit routing`** (it judges
-   real traffic, so it is the check that catches a change which unit tests cannot see). Commit small.
+   `&& node src/test_costing.mjs && node src/test_statusbar.mjs && node src/test_config_safety.mjs`, then
+   **`cla-gw audit routing`** (it judges real traffic, so it is the check that catches a change which unit
+   tests cannot see). Commit small.
 6. `.probe/` is gitignored scratch: stand-in control/log, throwaway launchers, watcher output. Safe
    to read, safe to delete (except while someone's probe is live).
 
@@ -218,6 +219,28 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   Tests: selection/sticky/quota_surface(39)/costing(39)/statusbar(26) all green. `quota_surface`'s fake
   upstream now emits a **real-shaped** usage object and asserts `$0.119517` — the fixture that would have
   caught the original bug.
+- **10-23 09:35 — `/switch` inside Claude Code, and the config write made safe for it.** Files: new
+  `commands/switch.md`, `src/cli.mjs` (`install-slash`), `src/config.mjs` (atomic save, tolerant load), new
+  `src/test_config_safety.mjs` (5 checks).
+  `cla-gw install-slash` copies `commands/switch.md` to `~/.claude/commands/switch.md`, which makes **`/switch`,
+  `/switch b`, `/switch next`, `/switch off`** available at the Claude Code prompt. Why it is safe rather
+  than "hope the model does the right thing": the `!`cla-gw switch $ARGUMENTS`` line in that file is run by
+  the harness **before** the model ever sees the prompt, so the account change is shell, deterministic; the
+  model is only asked to read the gateway's output back. `disable-model-invocation: true` means Claude
+  cannot decide to switch accounts by itself, and `allowed-tools: Bash(cla-gw switch:*)` limits the command
+  to one prefix — it cannot reach `enable`, `disable`, `forget`, or anything but the pin in config.json.
+  (CC has merged custom commands into skills; `.claude/commands/*.md` still works, confirmed on 2.1.305 docs.
+  Installed to `C:\Users\thest\.claude\commands\switch.md`; an already-running session may need a restart to
+  list it. Re-running the installer is idempotent and refuses to overwrite a file that differs.)
+  The command file also pins down the two things a chat gets wrong about switching: this turn does not
+  change accounts (the pin applies to the NEXT request, a streaming reply finishes where it started), and
+  the `gw→X` badge is per-conversation, so it can legitimately disagree with the pool.
+  **`src/config.mjs`**, because /switch makes concurrent writes normal: `saveConfig` now writes a temp file
+  and renames (a half-written config.json parses to nothing and would take the whole pool down for that
+  request), and `loadConfig` retries once then keeps serving on the last config that parsed, reporting the
+  problem — with nothing cached it still throws rather than inventing an empty pool. New suite covers all
+  five properties, run as child processes against `CLAUDE_GW_DATA_DIR` so the live files are never touched.
+  All seven suites green; `cla-gw switch` roundtrip left the pin as found (`null`) and left no `.tmp` behind.
 - **10-23 09:20 — the per-conversation badge could read as a pool statement; it now says which it means**
   (`src/statusline.mjs`, `src/test_statusbar.mjs` +5 checks → 40, `src/config.mjs` one line). Observed live:
   a Claude Code terminal showing `gw→B` while `cla-gw switch` said the pool was serving D. Both were true:
