@@ -14,10 +14,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 export const HOME = process.env.USERPROFILE || process.env.HOME;
-export const DATA_DIR = path.join(
-  process.env.LOCALAPPDATA || path.join(HOME, '.local', 'share'),
-  'claude-gw',
-);
+// CLAUDE_GW_DATA_DIR moves every live file in one place - used by the probe harnesses and by tests that
+// need to feed a fixture status.json to src/statusline.mjs without touching the running gateway's state.
+export const DATA_DIR = process.env.CLAUDE_GW_DATA_DIR
+  || path.join(process.env.LOCALAPPDATA || path.join(HOME, '.local', 'share'), 'claude-gw');
 export const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 export const LOG_PATH = path.join(DATA_DIR, 'gateway.jsonl');
 export const PID_PATH = path.join(DATA_DIR, 'gateway.pid');

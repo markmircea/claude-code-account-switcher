@@ -75,7 +75,16 @@ async function main() {
       opens = ` | all full, ${poolLabels[i]} opens ${new Date(blocked[i]).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
     }
   }
-  console.log(`gw→${mark}${serving}${usage} [${pool}]${disabled}${opens}`);
+  // A failed response stamps the conversation too, so the badge can read "B" when B only ever answered
+  // with an error - and if that request was a detour, the pool is NOT on B. Seen live: a chat showing
+  // `gw->B` after a 403 detour while the pool was serving on D. The badge is per-conversation truth, not
+  // the pool's choice, so it has to say which one it is talking about.
+  const last = hit ? hit[1] : null;   // `hit` is the [sessionId, info] ENTRY - reading hit.status is undefined
+  const fail = (last && last.status >= 400)
+    ? ` | last reply ${last.status} from ${serving}` +
+      (sticky && sticky !== serving ? `; pool is on ${sticky}` : '')
+    : '';
+  console.log(`gw→${mark}${serving}${usage} [${pool}]${disabled}${opens}${fail}`);
 }
 
 main().catch(() => console.log('gw: ?'));

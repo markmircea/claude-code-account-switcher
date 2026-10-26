@@ -218,6 +218,23 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   Tests: selection/sticky/quota_surface(39)/costing(39)/statusbar(26) all green. `quota_surface`'s fake
   upstream now emits a **real-shaped** usage object and asserts `$0.119517` — the fixture that would have
   caught the original bug.
+- **10-23 09:20 — the per-conversation badge could read as a pool statement; it now says which it means**
+  (`src/statusline.mjs`, `src/test_statusbar.mjs` +5 checks → 40, `src/config.mjs` one line). Observed live:
+  a Claude Code terminal showing `gw→B` while `cla-gw switch` said the pool was serving D. Both were true:
+  the badge is looked up by `session_id` in status.json's `sessions` map, and a FAILED response stamps it
+  too — that chat's last answer had been a 403 detour onto B at 07:55. The badge is per-conversation truth,
+  so the fix is not to change the routing but to stop the omission: a session whose last reply was 4xx now
+  prints `gw→B 5h 100% 7d 68% [B,C,D] | last reply 403 from B; pool is on D`. The chat moved back to
+  `gw→D` by itself on its next request (D served it at 08:07:55), which is the designed behaviour — a
+  detour never moves stickiness.
+  Two bugs the new tests caught immediately, both worth remembering: `sessions` entries are
+  `[sessionId, info]` PAIRS, so `hit.status` is `undefined` and the whole clause silently never fired
+  (`hit[1].status` is the real one); and a freshness test cannot use the fixed `NOW` clock the bar tests
+  use, because the statusline compares against the real wall clock by design.
+  `src/config.mjs`: `DATA_DIR` now honours `CLAUDE_GW_DATA_DIR`, so a test/probe can point every live file
+  at a fixture dir instead of writing into the running gateway's state — the statusline checks need this and
+  the probe harnesses want it. Nothing sets it today; the CLI and gateway resolve the real dir unchanged.
+  No restart needed (the statusline is a separate short-lived process that only reads files).
 - **10-23 09:05 — OPEN WORK found while answering "why did Claude Code say the org disabled subscription
   access?"** At 07:54:52 and 07:55:14 the user's `claude-opus-5-5` requests went out as `detour` to **B** and
   B answered **403**, three times; the client then printed its own org-disabled banner. B's state carries

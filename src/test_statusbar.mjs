@@ -141,5 +141,45 @@ ok('the hover names which account will serve them', /via B/.test(h1.tooltip));
 ok('no holds -> no cell', !/⏳/.test(ext._render(cfg, state, { cost: status.cost, holds: { n: 0 } }, true, NOW).text));
 ok('a gateway without the holds field still renders', !/⏳/.test(ext._render(cfg, state, { cost: status.cost }, true, NOW).text));
 
+// The per-conversation badge (src/statusline.mjs, what Claude Code shows as `gw→X`).
+//
+// Why this is tested: the badge is looked up by session_id, and a FAILED response stamps it too. That is
+// how a chat ends up showing `gw→B` when B only ever answered it with a 403 detour while the pool was
+// serving on D — per-conversation truth that reads like a pool statement. Fixtures are written to a throw-
+// away dir via CLAUDE_GW_DATA_DIR so the running gateway's status.json is never touched.
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const sdir = path.join('.probe', 'statusline');
+fs.mkdirSync(sdir, { recursive: true });
+// The statusline compares against the REAL clock (it must be honest about staleness), so this fixture is
+// built from Date.now() rather than the fixed NOW the bar checks above use.
+const SNOW = Date.now();
+const statusFixture = (ts) => JSON.stringify({
+  ts, pin: null, pool: ['B', 'C', 'D'], disabled: [], requests: 1, errors: 0,
+  accounts: {
+    B: { u5h: 1, u7d: 0.68, s5h: 'rejected', r5h: Math.floor(SNOW / 1000) - 3600, activeAt: SNOW - 9e7 },
+    C: { u5h: 1, u7d: 0.68, s5h: 'rejected', r5h: Math.floor(SNOW / 1000) - 3600, activeAt: SNOW - 8e7 },
+    D: { u5h: 0.38, u7d: 0.05, s5h: 'allowed', activeAt: SNOW },
+  },
+  sessions: [['badchat', { account: 'B', status: 403, ts: SNOW }],
+             ['goodchat', { account: 'D', status: 200, ts: SNOW }]],
+});
+const askStatusline = (sid, ts = Date.now()) => {
+  fs.writeFileSync(path.join(sdir, 'status.json'), statusFixture(ts));
+  return execFileSync(process.execPath, ['src/statusline.mjs'], {
+    input: JSON.stringify({ session_id: sid }),
+    env: { ...process.env, CLAUDE_GW_DATA_DIR: path.resolve(sdir) },
+  }).toString().trim();
+};
+
+const badgeBad = askStatusline('badchat');
+ok('a failed last reply is not shown as a plain account badge', /gw→B/.test(badgeBad) && /last reply 403 from B/.test(badgeBad), badgeBad);
+ok('and it says where the pool actually is', /pool is on D/.test(badgeBad), badgeBad);
+ok('a served conversation gets no failure note', !/last reply/.test(askStatusline('goodchat')));
+ok('a conversation the gateway has not served is marked as inferred', /gw→~D/.test(askStatusline('never-seen')));
+ok('a stale status.json says idle rather than an account', /gw: idle/.test(askStatusline('badchat', SNOW - 10 * 60_000)));
+
 console.log(fail ? `\n${fail} FAILED` : '\nstatus bar shows the whole pool');
 process.exit(fail ? 1 : 0);
