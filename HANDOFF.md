@@ -218,6 +218,32 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   Tests: selection/sticky/quota_surface(39)/costing(39)/statusbar(26) all green. `quota_surface`'s fake
   upstream now emits a **real-shaped** usage object and asserts `$0.119517` — the fixture that would have
   caught the original bug.
+- **10-23 09:05 — OPEN WORK found while answering "why did Claude Code say the org disabled subscription
+  access?"** At 07:54:52 and 07:55:14 the user's `claude-opus-5-5` requests went out as `detour` to **B** and
+  B answered **403**, three times; the client then printed its own org-disabled banner. B's state carries
+  `overageStatus: rejected, overageDisabledReason: "org_level_disabled"` — that is an **org policy switch**,
+  not a lapsed payment (a lapsed payment looks completely different here: A's `402 credit balance is too low`).
+  Two gaps this exposes, neither fixed yet:
+  1. **The log carries no body for a 4xx**, so the exact upstream sentence — the one thing that would settle
+     account-vs-org-vs-payment — is gone. Worth logging a truncated body on `status >= 400`.
+  2. **A 403 does not park an account.** Only 429/consent shapes set `blockedUntil`, so B stays eligible and
+     every future model-gate detour for that model lands on the same wall and pays the same failure. Either
+     park an account that answers 403 on `org_level*`/entitlement text, or `cla-gw disable B` by hand until
+     that org's Claude Code access is switched back on.
+- **10-23 09:05 — new command: `cla-gw switch` — manual account choice in one hand** (`src/cli.mjs`; no
+  gateway restart needed, config.json is re-read per request). Files touched: `src/cli.mjs` only.
+  `cla-gw switch` lists the pool with what a human actually needs to decide: which account is **serving**
+  now (last `activeAt`, not the pin), which are pinned/disabled, each window as
+  `5h 38% allowed` / `5h USED until 03:10` / `5h 100% used, clock says refilled (unverified)`, plus
+  `[last response 403 at 7:55:14 AM]`. `switch C` pins C, `switch next` pins the next account that is
+  genuinely open (most headroom first), `switch off` returns to automatic. Three honesty rules in it:
+  a `rejected` window whose reset epoch has passed is printed as **unverified**, not `allowed` (only the
+  next request proves a refill); pinning into a currently-limited account warns loudly that a pin is
+  honoured, so chats will be *refused* with that account's reopen time instead of moved; and it says the
+  live reply is not moved and the first request on a new account rebuilds the prompt cache. `--json` for
+  scripts/the status bar so nothing parses prose. `use <label>|none` stays as the raw setter.
+  Verified live: listing, `next`, pin/off roundtrip (pin left as it was: `null`), unknown label, `--json`.
+  All six suites green. `switch` was added to the usage lines.
 - **10-23 08:44 — RESTARTED as announced** (quiet gap 48 s, no holds since 04:44). Verified on one tiny
   haiku request: the record now carries `s5h:"allowed" u5h:0.38 r5h:… s7d:"allowed" r7d:… consentUntil:null`
   and `costUsd 0.000029`, and `cla-gw audit routing --hours 1` reports no violations.

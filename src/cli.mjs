@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // cla-gw control CLI. This is the authoritative surface; the later dashboard is a skin over it.
 //
-//   cla-gw start | stop | status | ls | use <label>|none | enable <label> | disable <label> | env
+//   cla-gw start | stop | status | ls | switch [label|next|off] | use <label>|none | enable <label> | disable <label> | env
 //
 // Naming (PLAN.md phase 5): start|stop act on the gateway itself;
 // enable|disable act on an account's rotation membership. Never overloaded.
@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { ensureConfig, loadConfig, saveConfig, pool, PID_PATH, CONFIG_PATH, LOG_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState } from './config.mjs';
+import { ensureConfig, loadConfig, saveConfig, pool, availability, poolReopening, PID_PATH, CONFIG_PATH, LOG_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState } from './config.mjs';
 import { resolveBearer, describeIdentity } from './creds.mjs';
 import { addAccount } from './add.mjs';
 import { vaultLs, vaultRm } from './vault.mjs';
@@ -389,6 +389,108 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       return;
     }
 
+    case 'switch': {
+      // Manual account choice, one hand. Wraps the `use` pin with the state you need to choose well.
+      //   cla-gw switch          where are we, what is available, what to type next
+      //   cla-gw switch C        pin to C
+      //   cla-gw switch next     move to the next account that is actually open
+      //   cla-gw switch off      stop pinning; the rules decide again
+      // No restart: config.json is re-read per request. Applies to the NEXT request of every chat, and an
+      // in-flight reply finishes on the account it started on.
+      const json = argv.includes('--json');
+      // Flags and the label argument are separated so `switch --json` still counts as "no target given".
+      const arg = (argv.slice(1).filter((x) => !x.startsWith('--'))[0] || '').toLowerCase();
+      const st = readAccountState();
+      const now = Date.now();
+      // Which account served last = the one the rules consider in use (stickiness), independent of the pin.
+      let maxActive = 0;
+      for (const a of cfg.accounts) maxActive = Math.max(maxActive, st[a.label]?.activeAt || 0);
+      const pct = (v) => (typeof v === 'number' ? `${Math.round(v * 100)}%` : '?');
+      const win = (status, reset, used, now) => {
+        // A `rejected` whose reset epoch has already passed is not a known block - it is a claim from an
+        // older request that time has since overtaken. Only the next request can prove it is open again,
+        // so it must not print as plain 'allowed' next to 100% used.
+        if (status === 'rejected' && reset && reset * 1000 > now) return `USED until ${new Date(reset * 1000).toLocaleTimeString()}`;
+        if (status === 'rejected') return `${pct(used)} used, clock says refilled (unverified)`;
+        if (status === 'allowed') return `${pct(used)} allowed`;
+        return 'unknown';
+      };
+      // Deliberately over cfg.accounts, not pool(): a DISABLED account must still be listed, or switching
+      // to it reads as "no such account" instead of "it is disabled, here is how to bring it back".
+      const rows = cfg.accounts.map((a) => {
+        const s = st[a.label] || {};
+        const av = availability(s, now);
+        return { label: a.label, enabled: a.enabled !== false, pinned: cfg.active === a.label,
+                 serving: !!s.activeAt && s.activeAt === maxActive, blocked: av.blocked, readyAt: av.readyAt,
+                 windows: `5h ${win(s.s5h, s.r5h, s.u5h, now)}   7d ${win(s.s7d, s.r7d, s.u7d, now)}`,
+                 last: s.lastStatus ? `last response ${s.lastStatus} at ${new Date(s.lastSeen).toLocaleTimeString()}` : 'never served through the gateway' };
+      });
+      const serving = rows.find((r) => r.serving);
+
+      if (!arg) {
+        // Machine-readable for the VS Code status bar or any script, so nothing has to parse prose.
+        if (json) {
+          console.log(JSON.stringify({ serving: serving?.label ?? null, pin: cfg.active ?? null,
+            accounts: rows.map((r) => ({ label: r.label, enabled: r.enabled, serving: r.serving,
+              pinned: r.pinned, blocked: r.blocked.map((b) => ({ win: b.win, readyAt: b.readyAt })),
+              u5h: st[r.label]?.u5h ?? null, u7d: st[r.label]?.u7d ?? null,
+              lastStatus: st[r.label]?.lastStatus ?? null })) }));
+          return;
+        }
+        console.log(`serving now: ${serving ? serving.label : '(nothing has served yet)'}   pin: ${cfg.active ?? '(none - automatic)'}\n`);
+        for (const r of rows) {
+          console.log(`  ${r.pinned ? '▶' : ' '} ${r.label}  ${r.serving ? 'serving  ' : '         '}` +
+            `${r.enabled ? '' : 'DISABLED  '}${r.windows}` +
+            (r.blocked.length
+              ? `   BLOCKED: ${r.blocked.map((b) => b.win).join('+')} until ${new Date(r.readyAt).toLocaleString()}`
+              : '   not blocked') +
+            `   [${r.last}]`);
+        }
+        console.log('\n  cla-gw switch <label>   pin one (applies on the next request, no restart)');
+        console.log('  cla-gw switch next      the next account that is open right now');
+        console.log('  cla-gw switch off       back to automatic (stays on one account until a window fills)');
+        console.log('\n  a live reply is not moved - it finishes on the account it started on, and the first');
+        console.log('  request on a new account rebuilds the prompt cache (slower, and those tokens are paid)');
+        return;
+      }
+      if (/^(off|auto|none)$/.test(arg)) {
+        cfg.active = null; saveConfig(cfg);
+        console.log('pin cleared: automatic routing again (one account stays in use until a window is full).');
+        return;
+      }
+      let target = rows.find((r) => r.label.toLowerCase() === arg);
+      if (arg === 'next') {
+        // Prefer an account that is genuinely open, and among those the one with the most headroom left.
+        const open = rows.filter((r) => r.enabled && !r.blocked.length && r.label !== serving?.label)
+          .sort((x, y) => Math.max(st[x.label]?.u5h ?? 0, st[x.label]?.u7d ?? 0)
+                          - Math.max(st[y.label]?.u5h ?? 0, st[y.label]?.u7d ?? 0));
+        if (!open.length) {
+          const next = poolReopening(cfg, st, now);
+          console.log('every other account is limited right now, so switching would park you on a wall.'
+            + (next ? ` The pool reopens with ${next.label} at ${new Date(next.readyAt).toLocaleString()}.` : ''));
+          return;
+        }
+        target = open[0];
+      }
+      if (!target) { console.log(`no such account "${argv[1]}". Labels: ${rows.map((r) => r.label).join(', ')}`); return; }
+      if (!target.enabled) {
+        console.log(`${target.label} is disabled (cla-gw enable ${target.label} to bring it back). Not pinned.`);
+        return;
+      }
+      cfg.active = target.label; saveConfig(cfg);
+      console.log(`pinned to ${target.label} - applies on the next request of every chat (hot reload, no restart).`);
+      console.log(`  evidence for ${target.label}: ${target.last}`);
+      if (target.blocked.length) {
+        console.log(`WARNING: ${target.label} is limited now (${target.blocked.map((b) => b.win).join('+')}) ` +
+          `and does not reopen until ${new Date(target.readyAt).toLocaleString()}. A pin is honoured, so chats ` +
+          'will be refused with that time instead of moved to an account that is open. `cla-gw switch off` undoes it.');
+      }
+      if (serving && serving.label !== target.label) {
+        console.log(`was ${serving.label}: that chat's prompt cache is rebuilt on ${target.label}'s first request.`);
+      }
+      return;
+    }
+
     case 'use': {
       const label = argv[1];
       if (!label) { console.log('usage: cla-gw use <label>|none'); return; }
@@ -467,6 +569,7 @@ Re-run with --yes if you really mean deletion.`);
 
     default:
       console.log('usage: cla-gw start | stop | status | health | check [labels] | doctor | activate [--legacy|--no-startup] | deactivate | reset-state | notify | ls | add <label> [--paste|--auto] | forget <label> --yes |');
+      console.log('       switch [label|next|off]  (manual account choice: no args = the pool + what to type)');
       console.log('       use <label>|none | enable <label> | disable <label> | email <label> <addr> | check [labels] | cost [--days N] | prices | env | clear-env | statusline');
   }
 }
