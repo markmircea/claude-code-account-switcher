@@ -38,15 +38,33 @@ const stats = {
 };
 const dayKey = (ts = Date.now()) => new Date(ts).toISOString().slice(0, 10);
 
-// stats is per-process, but the status bar shows "today". Without this, a restart mid-day would drop
-// the day's spend to $0.00 and the number would silently be wrong. The log is the durable record, so
-// the day is re-read from it on boot (tail only - it is an append-only file that grows all week).
+// Rolling windows over the per-day map: the last 1/7/30 day-keys, plus everything ever captured.
+// Deliberately rolling, not calendar - "the past day/week/month" is the question, and a Monday or
+// 1st-of-month boundary would make the figure fall without any traffic. The hover shows these.
+function costPeriods(byDay, now) {
+  const DAY = 86_400_000;
+  const wk = new Set(), mo = new Set();
+  for (let i = 0; i < 7; i++) wk.add(dayKey(now - i * DAY));
+  for (let i = 0; i < 30; i++) mo.add(dayKey(now - i * DAY));
+  let week = 0, month = 0, allTime = 0;
+  for (const [dk, v] of Object.entries(byDay)) {
+    allTime += v;
+    if (wk.has(dk)) week += v;
+    if (mo.has(dk)) month += v;
+  }
+  return { day: byDay[dayKey(now)] || 0, week, month, allTime };
+}
+
+// stats is per-process, but the status bar shows "today" (and the hover day/week/month/all-time).
+// Without this, a restart mid-day would drop the day's spend to $0.00 and the number would silently
+// be wrong. The log is the durable record, so the totals are re-read from it on boot. The scan used
+// to be capped at a 4 MB tail - which silently truncated the "all time" figure as the log grew. The
+// cap is gone: it is one read at boot, and `cla-gw cost` already reads the whole file per invocation.
 // Records written before usage capture worked have neither `usage` nor `usageMiss`, so they are skipped:
 // the day starts from zero and coverage counts only what this version could actually see.
 try {
   const raw = fs.readFileSync(LOG_PATH, 'utf8');
-  const tail = raw.length > 4_000_000 ? raw.slice(-4_000_000) : raw;
-  for (const line of tail.split('\n')) {
+  for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
     let l = null;
     try { l = JSON.parse(line); } catch { continue; }
@@ -274,6 +292,7 @@ function writeStatus(cfg, force = false) {
       // coverage/unpriced/partial are here because a cost number without them is unverifiable: the bar
       // has to be able to say how much of the traffic it did NOT price.
       cost: { todayUsd: stats.costByDay[dayKey()] || 0, totalUsd: stats.costUsd,
+        periods: costPeriods(stats.costByDay, now),
         byDay: stats.costByDay, byAccount: stats.byAccountCost, byModel: stats.costByModel,
         coverage: { priced: stats.pricedResponses, served: stats.servedCostable, partial: stats.partialResponses,
                     blind: stats.blindResponses },

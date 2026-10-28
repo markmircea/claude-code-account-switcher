@@ -59,10 +59,17 @@ const bar = r.text.replace('$(pulse) ', '');
 console.log(`bar: ${bar}\n`);
 
 ok('every pool account is on the bar without hovering',
-  ['B', 'C', 'D'].every((l) => new RegExp(`(^|[ ·])▸?${l}(?= |·|$)`).test(bar)), bar);
+  ['B', 'C', 'D'].every((l) => new RegExp(`(^|[ ·])(\\$\\(check\\) )?${l}(?= |·|$)`).test(bar)), bar);
 ok('a disabled account is still listed, marked off', /(^|[ ·])A off/.test(bar));
-ok('the serving account is marked and comes first', bar.indexOf('▸D') < bar.indexOf(' B') && bar.includes('▸D'), bar.slice(0, 20));
-ok('the serving account carries its 5h/7d usage', /▸D 28%\/25%/.test(bar));
+ok('the serving account is marked with a check and comes first',
+  bar.indexOf('$(check) D') < bar.indexOf(' B') && bar.includes('$(check) D'), bar.slice(0, 30));
+ok('exactly one check on the bar: standby and blocked accounts carry no mark',
+  (bar.match(/\$\(check\)/g) || []).length === 1, bar);
+// A pinned/sticky account that is ITSELF blocked must not wear the check next to its own ⛔.
+const pinnedBlocked = ext._render({ ...cfg, active: 'B' }, state, status, true, NOW);
+ok('a blocked serving account keeps its ⛔ cell and gets no check',
+  /(^|[ ·])B ⛔/.test(pinnedBlocked.text) && !/\$\(check\) B/.test(pinnedBlocked.text), pinnedBlocked.text);
+ok('the serving account carries its 5h/7d usage', /\$\(check\) D 28%\/25%/.test(bar));
 ok('a quota-blocked account says WHEN, not a percentage', /B ⛔\d/.test(bar) && !/B \d/.test(bar));
 ok('a terms-walled account says it needs terms, not a clock', /C ⚠terms/.test(bar));
 ok('cost stays on the bar, and >= because the fixture has a partial stream', /(≈|≥)\$1\.23 api/.test(bar), bar);
@@ -79,14 +86,24 @@ ok('a sub-cent day does not clutter the bar (it reads as noise next to the pool)
 ok('but the hover still shows it, with enough digits to read', /\$0\.000400/.test(hover), (hover.match(/\$0\.000400/) || [''])[0]);
 const floorHover = ext._render(cfg, state, withCost({ ...covStatus.cost, coverage: { priced: 40, served: 41, partial: 9 } }), true, NOW);
 ok('a partial stream turns the bar and the hover into a floor (>=), not an equals',
-  floorHover.text.includes('≥') && floorHover.tooltip.includes('>='), floorHover.text);
+  floorHover.text.includes('≥') && floorHover.tooltip.includes('≥'), floorHover.text);
 const covHover = ext._render(cfg, state, status, true, NOW).tooltip;
-ok('hover states its coverage: priced N of M', /Priced \*\*40 of 41\*\*/.test(covHover), (covHover.match(/Priced[^\n]*/) || [''])[0]);
-ok('hover breaks cost down per model, in tokens', /claude-opus-5-5/.test(covHover) && /40.0k/.test(covHover));
-ok('hover shows the exact rate rows the gateway used, with the table date',
-  /`claude-opus-5-5` 4\/20 in-out, writes 5\/8, hit 0\.2/.test(covHover) && /2026-10-23/.test(covHover));
-ok('hover refuses to invent rates an old gateway did not publish',
-  /not publishing the rates/.test(ext._render(cfg, state, withCost({ ...covStatus.cost, rates: [] }), true, NOW).tooltip));
+ok('hover states its coverage in one footnote: priced N of M', /40 of 41 served responses priced/.test(covHover),
+  covHover.split('\n').find((l) => l.includes('served responses priced')) || '');
+ok('hover gives the rolling windows the user asked for: day, week, month, all-time',
+  /day .*week .*month .*all-time/.test(covHover), (covHover.match(/day [^\n]*/) || [''])[0]);
+ok('the audit dump is gone from the hover: no per-model token table, no rate rows',
+  !/cache-w/.test(covHover) && !/in-out/.test(covHover) && !/\| model \|/.test(covHover));
+ok('the by-account cost row is gone too (cla-gw cost owns the breakdown)', !/by account/.test(covHover));
+// An OLD gateway (no cost.periods field) must still get the full window line, derived from byDay.
+const oldGwCost = { todayUsd: 1.234, totalUsd: 4.5,
+  byDay: { [new Date(NOW).toISOString().slice(0, 10)]: 1.234,
+           [new Date(NOW - 3 * 86400_000).toISOString().slice(0, 10)]: 2.0,
+           [new Date(NOW - 40 * 86400_000).toISOString().slice(0, 10)]: 1.266 } };
+const oldGwHover = ext._render(cfg, state, { cost: oldGwCost }, true, NOW).tooltip;
+ok('an old gateway without cost.periods still gets day/week/month/all-time, computed from byDay',
+  /day \*\*\$1\.23/.test(oldGwHover) && /week \*\*\$3\.23/.test(oldGwHover) && /all-time \*\*\$4\.50/.test(oldGwHover),
+  (oldGwHover.match(/day [^\n]*/) || [''])[0]);
 ok('stale rates are called out, not presented as current',
   /days old/.test(ext._render(cfg, state, withCost({ ...covStatus.cost, pricesAsOf: '2025-01-01' }), true, NOW).tooltip));
 const unpHover = ext._render(cfg, state, withCost({ ...covStatus.cost, unpriced: { 'claude-opus-6-0': 3 } }), true, NOW).tooltip;
@@ -97,14 +114,16 @@ ok('an empty cost block says nothing is priced rather than showing $0',
 
 // The hover must still carry the detail the bar now cannot fit.
 ok('hover still table-formats every account', ['B', 'C', 'D'].every((l) => r.tooltip.includes(`**${l}**`)));
+ok('the hover marks the serving account with a colored check', /✅ serving/.test(r.tooltip) && !/✅ standby/.test(r.tooltip));
 ok('hover explains the terms wall', /accepts the updated Consumer Terms/.test(r.tooltip));
 ok('alarm stays on when the whole pool is walled', ext._render(cfg,
   { B: { ...state.B, consentUntil: NOW + HOUR }, C: state.C, D: { ...state.D, s5h: 'rejected', r5h: (NOW + HOUR) / 1000 } },
   status, true, NOW).alarm === true);
 
 // Degenerate pools must not render an empty or misleading bar.
-const oneAcct = { ...cfg, accounts: [{ label: 'B', kind: 'vault' }] };
-ok('single-account pool still names it', /gw: ▸B/.test(ext._render(oneAcct, { B: state.B }, status, true, NOW).text));
+const oneAcct = { ...cfg, accounts: [{ label: 'D', kind: 'vault' }] };
+ok('single-account pool still names it', /gw: \$\(check\) D/.test(ext._render(oneAcct, { D: state.D }, status, true, NOW).text));
+ok('a single blocked account names itself with no check', /gw: B ⛔/.test(ext._render({ ...cfg, accounts: [{ label: 'B', kind: 'vault' }] }, { B: state.B }, status, true, NOW).text));
 const allOff = ext._render({ ...cfg, accounts: [{ label: 'A', enabled: false }] }, {}, status, true, NOW).text;
 ok('all accounts disabled: still lists them, marks them off, no fake usage', /A off/.test(allOff) && !/\d%/.test(allOff), allOff);
 ok('no accounts configured at all says so', /none enabled/.test(ext._render({ ...cfg, accounts: [] }, {}, status, true, NOW).text));
@@ -122,7 +141,7 @@ const blindCost = { todayUsd: 3.0, totalUsd: 9.0, byAccount: {}, byModel: {},
   coverage: { priced: 4, served: 4, partial: 0, blind: 137 } };
 const b1 = ext._render(cfg, state, { cost: blindCost }, true, NOW);
 ok('pre-capture records force the bar to a floor marker', /≥\$3\.00 api/.test(b1.text), b1.text);
-ok('the hover names the blind spot', /Blind spot: \*\*137\*\*/.test(b1.tooltip));
+ok('the hover names the blind spot in the footnote', /137 predate token capture/.test(b1.tooltip));
 const b2 = ext._render(cfg, state, { cost: { ...blindCost, coverage: { priced: 4, served: 5, partial: 1, blind: 0 } } }, true, NOW);
 ok('a stream cut off mid-output also forces the floor marker', /≥\$3\.00 api/.test(b2.text), b2.text);
 const b3 = ext._render(cfg, state, { cost: { ...blindCost, coverage: { priced: 4, served: 4, partial: 0, blind: 0 } } }, true, NOW);

@@ -445,6 +445,32 @@ same trap applies to them.
    `--backfill`/honest-absence story for pre-fix days; (d) `probe_upstream`/probe traffic currently lands in
    the same per-day sums as real chats — label or exclude it.
 
+## 10-28 09:00 — hover de-noised + rolling cost windows + serving check (ext 0.3.0)
+
+The user's complaint was not the numbers, it was the hover: ~40 lines of audit (by-model token table,
+rate rows, coverage essays, per-day row) buried the facts they actually want. What they asked for is
+ONE line: what would this have cost on the API for the past day / week / month / all time.
+
+- `src/gw.mjs` boot scan: the 4 MB log tail is GONE — it silently truncated the all-time figure as the
+  log grew (the log is 2.1 MB and climbing; `cla-gw cost` already reads the whole file). Full re-read
+  is once per boot and cheap. `cost.periods {day,week,month,allTime}` added to status.json — rolling
+  1/7/30 day-keys, not calendar (user: "no calendar"). The payload change is ADDITIVE: every existing
+  key is unchanged, so the running gateway, `statusline.mjs` and every `cla-gw` verb keep working.
+- `vscode/extension.js` 0.3.0: hover cost = one line `day · week · month · all-time` + one honesty
+  footnote (coverage/partial/blind collapsed into one sentence; the `≥` stays — the 2054 pre-capture
+  responses can never be reconstructed, user accepted a permanent floor marker). The audit tables are
+  NOT deleted, they moved: `cla-gw cost` / `cla-gw prices` remain the place that shows them. Old
+  gateway (no `cost.periods`) still renders: the extension derives the windows from `byDay`.
+- Bar: `$(check)` now marks the serving account (was `▸`). VS Code status items are single-color — the
+  check is a glyph, not literally green; the hover table gets `✅ serving` which does render colored.
+  Standby accounts carry no mark; blocked accounts are untouched (`⛔<clock>`), and a pinned-but-blocked
+  account gets NO check — a check next to a ⛔ is a contradiction (caught against live state, C was
+  exactly that when this ran).
+- Not restarted: the live gateway runs the old gw.mjs (no `cost.periods` published yet); the extension
+  fallback already shows correct windows. Restart whenever convenient to move the math gateway-side.
+- `test_statusbar.mjs` now pins the shape BOTH ways: the windows are present, and the audit dump is
+  absent (regression guard so the noise cannot creep back).
+
 ## CLAIMS
 
 | file | who | since | status |
@@ -461,3 +487,4 @@ same trap applies to them.
 | `vscode/extension.js` (hover: coverage, unpriced, per-model, `≥` floor), `vscode/package.json` (→ 0.2.2) | pi session | 10-23 04:15 | released — committed, 0.2.2 installed; **Reload Window** to pick it up. Still overlapped the linux-port `vscode/` claim at `DIR`/version only |
 | `vscode/extension.js` (`render()` bar only), `vscode/package.json` (0.2.1), `src/test_statusbar.mjs` (new), `HANDOFF.md` | pi session (this board's author) | 10-23 04:05 | released — committed; overlaps the linux-port `vscode/` claim at the `DIR`/version lines only |
 | `src/config.mjs` (`classifyCostRows`), `src/cli.mjs` (`cost` blind spot), `src/gw.mjs` (blind counted while priming), `vscode/extension.js` (0.2.3), `src/test_costing.mjs`, `src/test_statusbar.mjs`, `COSTING-PLAN.md`, `HANDOFF.md` | pi session (this board's author) | 10-23 08:30 | released — committed; **gateway restarted 08:32** as announced (quiet gap, last request 68 s earlier) |
+| `src/gw.mjs` (boot scan uncapped, `cost.periods`), `vscode/extension.js` + `vscode/package.json` (0.3.0: one-line windows hover, `$(check)` serving mark), `src/test_statusbar.mjs`, `HANDOFF.md` | pi session (this window) | 10-28 09:00 | released — committed; ext 0.3.0 installed (Reload Window to pick it up); **live gateway NOT restarted** — extension fallback covers it until convenient |

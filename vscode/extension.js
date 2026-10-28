@@ -66,7 +66,7 @@ function ratesAgeDays(asOf, now) {
   const t = Date.parse(asOf || '');
   return Number.isFinite(t) ? Math.floor((now - t) / 86_400_000) : Infinity;
 }
-const money = (v) => (v == null ? '?' : v >= 1 ? `$${v.toFixed(2)}` : v >= 0.01 ? `$${v.toFixed(3)}` : `$${v.toFixed(6)}`);
+const money = (v) => (v == null ? '?' : v === 0 ? '$0.00' : v >= 1 ? `$${v.toFixed(2)}` : v >= 0.01 ? `$${v.toFixed(3)}` : `$${v.toFixed(6)}`);
 
 // Pool's soonest reopening, the same computation pickAccount uses when it has nothing free.
 function poolOpening(pool, st, now) {
@@ -76,6 +76,23 @@ function poolOpening(pool, st, now) {
     if (u > now && (!best || u < best.readyAt)) best = { label: l, readyAt: u };
   }
   return best;
+}
+
+// Rolling day/week/month/all-time from whatever the gateway published. New gateways publish
+// cost.periods directly; old ones only publish byDay/todayUsd/totalUsd, so the same windows are
+// derived here. A hover must not break on either combination - the extension and the gateway restart
+// on different schedules.
+function costPeriodsOf(cost, now) {
+  if (cost.periods) return cost.periods;
+  const byDay = cost.byDay || {};
+  const DAY = 86_400_000;
+  const key = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const sum = (n) => { let s = 0; for (let i = 0; i < n; i++) s += byDay[key(now - i * DAY)] || 0; return s; };
+  let allTime = 0;
+  for (const v of Object.values(byDay)) allTime += v;
+  return { day: cost.todayUsd != null ? cost.todayUsd : sum(1),
+           week: sum(7), month: sum(30),
+           allTime: allTime || cost.totalUsd || 0 };
 }
 
 // Pure: everything the item shows, from the gateway's files. Exported so it can be checked outside VS Code.
@@ -96,16 +113,21 @@ function render(cfg, state, status, up, now = Date.now()) {
 
   // --- the bar itself: EVERY account, always. The whole point of the gateway is that the pool, not
   // one account, decides whether a chat can run; a bar that names only the serving account makes you
-  // hover to learn what the other two could do. `▸` = serving now, `⛔<clock>` = blocked until then,
-  // `⚠terms` = needs a human to sign in and accept the terms (waiting never fixes it), `off` = disabled.
-  // Usage is shown for every usable account, because "how much is left on C" is the question the
-  // gateway is supposed to answer without a command. Blocked accounts show the reopen time instead:
-  // their utilisation is not the interesting number. `open` and the separate terms cell are gone -
-  // once all accounts are on the bar they just repeat the earliest ⛔ cell.
+  // hover to learn what the other two could do. `$(check)` = serving now, `⛔<clock>` = blocked until
+  // then, `⚠terms` = needs a human to sign in and accept the terms (waiting never fixes it), `off` =
+  // disabled. A usable account that is simply not serving carries no mark. (VS Code status items are
+  // single-color, so the check is a glyph, not literally green - the hover's `✓ serving` uses the emoji,
+  // which does render colored.) Usage is shown for every usable account, because "how much is left on C"
+  // is the question the gateway is supposed to answer without a command. Blocked accounts show the
+  // reopen time instead: their utilisation is not the interesting number. `open` and the separate terms
+  // cell are gone - once all accounts are on the bar they just repeat the earliest ⛔ cell.
   const cellFor = (l) => {
     const s = st(l);
     const b = blockedUntil(s, now);
-    const mark = l === current ? '▸' : '';
+    // The check means "this one is answering right now", so it is withheld when the sticky/pinned
+    // account is itself blocked - a check next to a ⛔ reads as a contradiction. Blocked cells stay
+    // exactly as they were; standby cells carry no mark.
+    const mark = (l === current && !(s.consentUntil > now) && b <= now) ? '$(check) ' : '';
     if (s.consentUntil > now) return `${mark}${l} ⚠terms`;
     if (b > now) return `${mark}${l} ⛔${clock(b)}`;
     return `${mark}${l} ${pct(s.u5h, s.r5h, now)}/${pct(s.u7d, s.r7d, now)}`;
@@ -131,7 +153,7 @@ function render(cfg, state, status, up, now = Date.now()) {
     const s = st(l);
     const until = blockedUntil(s, now);
     const stuck = s.consentUntil > now ? 'needs terms accepted' : (s.blockedUntil && s.blockedUntil > now && !s.r5h ? 'parked (no window info)' : null);
-    const status = stuck || (until > now ? `blocked until ${when(until)}` : l === current ? 'serving' : 'standby');
+    const status = stuck || (until > now ? `blocked until ${when(until)}` : l === current ? '✅ serving' : 'standby');
     const seen = s.lastSeen ? `${Math.round((now - s.lastSeen) / 60000)} min ago` : 'never';
     return `| **${l}** | ${email(l) || '—'} | ${status} | ${pct(s.u5h, s.r5h, now)} | ${pct(s.u7d, s.r7d, now)} | ${s.r7d ? when(s.r7d * 1000) : '?'} | ${seen} |`;
   });
@@ -148,60 +170,33 @@ function render(cfg, state, status, up, now = Date.now()) {
     '',
   ];
   if (cost && ((cost.coverage && cost.coverage.priced) || cost.todayUsd)) {
+    // One line of money, one line of honesty. The per-model token table, the rate rows and the
+    // long coverage essays used to live here too; they turned a 3-second glance into a 40-line audit.
+    // They all still live in `cla-gw cost`, which is where someone who WANTS the audit goes.
     const cov = cost.coverage || {};
     // A stream cut off before its final output count arrived is priced from what did arrive, and a
-    // response recorded before token capture existed is priced at nothing at all. Either way the total is
-    // a floor. Showing "=" there would be a claim the data does not support.
-    const floor = (cov.partial || cov.blind) ? '>=' : '';
-    lines.push(`**Cost at API list prices** — what a metered key would have billed for the same traffic`,
+    // response recorded before token capture existed is priced at nothing at all. Either way the
+    // totals are floors. Showing no marker there would be a claim the data does not support.
+    const floor = (cov.partial || cov.blind) ? '≥' : '';
+    const p = costPeriodsOf(cost, now);
+    lines.push(`**Cost if this traffic had been metered API** — rolling windows at list prices`,
       '',
-      `| today | this gateway run | by account |`,
-      `|---|---|---|`,
-      `| **${floor}${money(cost.todayUsd)}** | ${floor}${money(cost.totalUsd)} | ${Object.entries(cost.byAccount || {}).map(([a, v]) => `${a} ${money(v)}`).join(' · ') || '—'} |`,
+      `day **${floor}${money(p.day)}** · week **${floor}${money(p.week)}** · month **${floor}${money(p.month)}** · all-time **${floor}${money(p.allTime)}**`,
       '');
-    if (cov.blind) {
-      lines.push(`Blind spot: **${cov.blind}** served response(s) were recorded before token capture existed,`,
-        'so the day is a floor, not the whole window. Those responses cannot be reconstructed — they were',
-        'never recorded. `cla-gw cost` prints the date capture begins from.', '');
-    }
-    const models = Object.entries(cost.byModel || {}).sort((a, b) => b[1].usd - a[1].usd);
-    if (models.length) {
-      lines.push('| model | reqs | input | output | cache-w | cache-r | searches | cost |',
-        '|---|---|---|---|---|---|---|---|');
-      for (const [m, t] of models) {
-        lines.push(`| ${m} | ${t.n} | ${tok(t.in)} | ${tok(t.out)} | ${tok(t.cw)} | ${tok(t.cr)} | ${t.search || 0} | ${money(t.usd)} |`);
-      }
-      lines.push('', 'Cache reads are priced on purpose: they are 0.1x (0.05x on opus-5-5/sonnet-5-5) and they are',
-        'the bulk of what an agent session would cost, which is exactly what the subscription is rationing.');
-      lines.push('');
-    }
-    // Coverage travels with the total. A cost number that does not say how much traffic it is missing
-    // is how a feature that priced 0 of 2,002 responses looked like a cheap month.
-    lines.push(`Priced **${cov.priced ?? '?'} of ${cov.served ?? '?'}** served responses`
-      + (cov.partial ? `; ${cov.partial} were cut off mid-stream, so the figure is a floor` : '') + '.', '');
+    // The floor marker travels with its explanation - one sentence, not a paragraph per caveat.
+    const bits = [];
+    if (cov.served != null) bits.push(`${cov.priced ?? '?'} of ${cov.served} served responses priced`);
+    if (cov.partial) bits.push(`${cov.partial} cut off mid-stream`);
+    if (cov.blind) bits.push(`${cov.blind} predate token capture and cannot be reconstructed`);
+    lines.push(`${floor ? `≥ = a floor, not an exact total: ${bits.join('; ')}.` : `Coverage: ${bits.join('; ')}.`} \`cla-gw cost\` breaks it down by model, account and day; \`cla-gw prices\` prints the rate table.`, '');
     const unp = Object.entries(cost.unpriced || {});
     if (unp.length) {
-      lines.push(`⚠ **not priced** (no rate row): ${unp.map(([m, n]) => `\`${m}\` ×${n}`).join(', ')}.`,
-        'Their tokens are counted and their money withheld — add a row in config.json -> `"prices"`.', '');
+      lines.push(`⚠ **not priced** (no rate row): ${unp.map(([m, n]) => `\`${m}\` ×${n}`).join(', ')} — add a row in config.json -> \`"prices"\`.`, '');
     }
-    const days = Object.entries(cost.byDay || {}).sort().slice(-7);
-    if (days.length) lines.push(`per day: ${days.map(([d, v]) => `${d.slice(5)} ${money(v)}`).join(' · ')}`, '');
-    const rates = cost.rates || [];
-    if (rates.length) {
-      lines.push(`rates per Mtok the gateway used (table as of \`${cost.pricesAsOf || '?'}\`): `
-        + rates.map((r) => `\`${r.model}\` ${r.in}/${r.out} in-out, writes ${r.w5}/${r.w1h}, hit ${r.cr}`).join(' · '), '');
-      const oldDays = ratesAgeDays(cost.pricesAsOf, now);
-      if (oldDays > STALE_RATES_DAYS) {
-        lines.push(`⚠ those rates are **${oldDays} days old**. Rates move — check`,
-          'platform.claude.com/docs/en/about-claude/pricing and update `src/config.mjs`, or override in',
-          'config.json -> `"prices"`. Run `cla-gw prices` to see the whole table.', '');
-      }
-    } else {
-      lines.push('This gateway is not publishing the rates behind its total — update it, then `cla-gw cost`',
-        'prints the exact rows used. The extension no longer keeps its own copy, because a copy drifts.', '');
+    const oldDays = ratesAgeDays(cost.pricesAsOf, now);
+    if (oldDays > STALE_RATES_DAYS) {
+      lines.push(`⚠ the rate table is **${oldDays} days old** (copied \`${cost.pricesAsOf}\`) — rates move; update \`src/config.mjs\` or config.json -> \`"prices"\`.`, '');
     }
-    lines.push('web search bills $10 per 1,000 searches when usage reports it; code execution bills by time and',
-      'is counted but deliberately not priced.', '');
   } else {
     lines.push('Cost: nothing priced yet. The gateway prices every response it serves AND says how many it',
       'did not — run `cla-gw cost` for the totals and the coverage.', '');
