@@ -327,7 +327,7 @@ running gateway, its config or your accounts:
 | `test_quota_surface` | Header auth, per-path re-signing, the quota shim, both holds, usage capture from a real-shaped stream |
 | `test_costing` | Token capture from usage objects copied from real traffic, and per-model pricing |
 | `test_statusbar` | What the VS Code bar and hover render (stubs `vscode`, calls the extension's `render()`) |
-| `test_config_safety` | Config writes under live traffic: atomic, and a corrupt file is never clobbered |
+| `test_config_safety` | Config writes under live traffic: atomic saves, a corrupt file keeps the last good config, and hot reload sees every edit, even two in one file-time tick |
 | `test_switch_cli` | `cla-gw switch` reaches every account and explains what a choice costs |
 
 Others need care:

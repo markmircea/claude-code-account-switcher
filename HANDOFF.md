@@ -482,6 +482,12 @@ ONE line: what would this have cost on the API for the past day / week / month /
   config keys, every file touched, security model, tests. It corrects the old "nothing under `~/.claude` is
   ever written" (`activate` writes the settings.json env block; `install-slash` writes `commands/`).
 - `npm test` added: the eight offline suites (rule 5).
+- **Fixed a hot-reload race found while proving `npm test` on a clean checkout:** `loadConfig()` cached on
+  `mtimeMs`, and Windows file times tick about every 16 ms, so an edit in the same tick as the previous write
+  was never seen (`test_config_safety` failed 3-4 runs in 10, on master too). The cache is now keyed on the
+  file's content. New case: 50 back-to-back same-size pin edits; the old code missed 9-20 of them on every
+  run, the new one none in 20 runs. **The live gateway (started 10-26) does not have it until restarted.**
+  `vault.mjs` caches on `mtimeMs` the same way; harmless in practice (a re-add is minutes apart), not changed.
 - `linux-port` (worktree `../claude-gw-linux`, 3 commits) is **not** merged and not public; the README says
   Windows only.
 - To publish later master changes, without switching this shared tree:
@@ -497,6 +503,7 @@ ONE line: what would this have cost on the API for the past day / week / month /
 
 | file | who | since | status |
 |---|---|---|---|
+| `README.md`, `LICENSE`, `package.json`, `.gitignore`, `COSTING-PLAN.md`, `HANDOFF.md`, `src/config.mjs` (`loadConfig` cache key), `src/test_config_safety.mjs`, `src/test_switch_cli.mjs` (comment) | Claude (public-release session) | 10-29 21:40 | released — committed; gateway NOT restarted |
 | `src/gw.mjs`, `src/config.mjs`, `src/probe_hold.mjs`, `src/test_quota_surface.mjs` | pi session (this board's author) | 18:05 | released — committed |
 | `src/config.mjs` (price table, scanUsage, poolReopening), `src/cli.mjs` (`cost`), `vscode/extension.js`, `src/gw.mjs` delivery paths | pi session | ~14:05 | released — committed |
 | `src/config.mjs` (holdStreamMaxMs default + why), `HANDOFF.md`, live `config.json` (ceiling → 10 min) | pi session | 21:12 | released — committed |

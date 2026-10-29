@@ -108,15 +108,18 @@ function parse(raw) {
   return cfg;
 }
 
-let cache = { mtimeMs: 0, cfg: null };
+let cache = { raw: null, cfg: null };
 
 // Hot reload: a `cla-gw disable B` from another process takes effect on the next request.
+// Keyed on the file's CONTENT, not its mtime: Windows file times tick about every 16 ms, so a write landing
+// in the same tick as the previous one kept the mtime and the change was never seen (test_config_safety
+// failed ~1 run in 3 on exactly that). The file is a few KB; reading it costs about what the stat did.
 export function loadConfig() {
-  const st = fs.statSync(CONFIG_PATH);
-  if (cache.cfg && cache.cfg.__mtime === st.mtimeMs) return cache.cfg;
+  let raw = fs.readFileSync(CONFIG_PATH, 'utf8');
+  if (cache.cfg && cache.raw === raw) return cache.cfg;
   let cfg;
   try {
-    cfg = parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    cfg = parse(raw);
   } catch (e) {
     // config.json is rewritten while the gateway is serving (that is what `cla-gw switch` and
     // `cla-gw use` do, now also from inside a chat via /switch). saveConfig writes to a temp file and
@@ -124,7 +127,7 @@ export function loadConfig() {
     // once" is a bad trade. Retry once, then keep serving on the last config that parsed.
     let again = null;
     const t = Date.now(); while (Date.now() - t < 5) { /* 5 ms: error path only */ }
-    try { again = parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch { /* fall through */ }
+    try { raw = fs.readFileSync(CONFIG_PATH, 'utf8'); again = parse(raw); } catch { /* fall through */ }
     if (!again) {
       if (cache.cfg) {
         console.error(`config.json unreadable (${e.message}); continuing on the last good config`);
@@ -134,8 +137,7 @@ export function loadConfig() {
     }
     cfg = again;
   }
-  cfg.__mtime = st.mtimeMs;
-  cache = { mtimeMs: st.mtimeMs, cfg };
+  cache = { raw, cfg };
   return cfg;
 }
 
@@ -148,7 +150,7 @@ export function saveConfig(cfg) {
   const tmp = `${CONFIG_PATH}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(out, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, CONFIG_PATH);
-  cache = { mtimeMs: 0, cfg: null }; // force reload
+  cache = { raw: null, cfg: null }; // force reload
   return out;
 }
 

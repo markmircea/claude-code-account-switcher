@@ -1,7 +1,7 @@
 // Claude Code `statusLine` command. Prints which gateway account is serving THIS conversation.
 //
 // Add to ~/.claude/settings.json (prints ready-to-paste JSON: node src/cli.mjs statusline):
-//   "statusLine": { "type": "command", "command": "node X:/projects/claude-gw/src/statusline.mjs" }
+//   "statusLine": { "type": "command", "command": "node <repo>/src/statusline.mjs" }
 //
 // Claude Code pipes a JSON object on stdin; we use session_id to look up the account the gateway
 // served for that session (F22). Pure file read - no network, no subprocess - because this runs on

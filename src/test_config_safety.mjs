@@ -69,5 +69,24 @@ ok('and it is reported, not swallowed silently', /config.json unreadable/.test(o
 ok('a corrupt file with nothing cached fails loudly rather than serving an empty pool',
   /threw:/.test(errRan), errRan.trim().slice(0, 120));
 
+// 3. Hot reload must see an edit that keeps the size and lands in the same file-time tick (a pin B -> C right
+//    after another save). Windows file times tick about every 16 ms; an mtime-keyed cache missed this.
+//    Fifty back-to-back rounds: with a coarse clock some of them land in one tick, so the old cache missed
+//    some nearly every run (measured 10-29); the content-keyed cache must miss none.
+out = run(`
+  import { saveConfig, loadConfig, CONFIG_PATH } from './src/config.mjs';
+  import fs from 'node:fs';
+  let missed = 0;
+  for (let i = 0; i < 50; i++) {
+    saveConfig({ active: 'B', accounts: [{ label: 'B', kind: 'oauth' }, { label: 'C', kind: 'oauth' }] });
+    loadConfig();
+    fs.writeFileSync(CONFIG_PATH, fs.readFileSync(CONFIG_PATH, 'utf8').replace('"active": "B"', '"active": "C"'));
+    if (loadConfig().active !== 'C') missed++;
+  }
+  console.log(JSON.stringify({ missed }));
+`);
+const r3 = jsonLine(out);
+ok('50 quick same-size edits (pin B -> C) are all picked up', r3.missed === 0, JSON.stringify(r3));
+
 console.log(fail ? `\n${fail} FAILED` : '\nconfig writes are safe under live traffic');
 process.exit(fail ? 1 : 0);
