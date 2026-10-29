@@ -1,6 +1,6 @@
 // `cla-gw switch` / /switch — manual account choice must reach EVERY account, and must refuse to park you
-// on a wall without saying so. Tested against a scratch CLAUDE_GW_DATA_DIR copy of the live files, so the
-// running gateway's pin is never touched.
+// on a wall without saying so. Tested against fixture files in a scratch CLAUDE_GW_DATA_DIR (.probe/switchtest),
+// so the running gateway's pin is never touched.
 //
 //   node src/test_switch_cli.mjs
 

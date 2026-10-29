@@ -4,3 +4,6 @@ node_modules/
 
 # probe scratch: fake-upstream control/log + throwaway launchers (never commit)
 .probe/
+
+# built extension packages: rebuild with `python vscode/pack.py`
+vscode/*.vsix

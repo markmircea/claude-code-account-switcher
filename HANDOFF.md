@@ -15,23 +15,24 @@ other. The rules are cheap; follow them.
 4. **Never point `upstream` at a fake server without saying so here.** While it points at a fake,
    every Claude chat on the machine is answered by that fake. If `.probe/hold-config.json` exists,
    somebody's probe is live — do not touch `upstream`, and do not delete that snapshot.
-5. Before and after any change: `node src/test_selection.mjs && node src/test_sticky.mjs &&
-   node src/test_routing_rules.mjs && node src/test_quota_surface.mjs` (38 checks in the last one)
-   `&& node src/test_costing.mjs && node src/test_statusbar.mjs && node src/test_config_safety.mjs
-   && node src/test_switch_cli.mjs`, then **`cla-gw audit routing`** (it judges real traffic, so it is the
-   check that catches a change which unit tests cannot see). Commit small.
+5. Before and after any change: **`npm test`** (the eight offline suites: selection, routing_rules, costing,
+   config_safety, quota_surface (39 checks), statusbar, sticky, switch_cli; none touches the live gateway),
+   then **`cla-gw audit routing`** (it judges real traffic, so it is the check that catches a change which unit
+   tests cannot see). Commit small.
 6. `.probe/` is gitignored scratch: stand-in control/log, throwaway launchers, watcher output. Safe
    to read, safe to delete (except while someone's probe is live).
 
 ## Live state (as of this commit)
 
-- Running gateway: port 8790, pool `B,C`, A disabled, upstream real.
-- **Restarted 10-23 04:44** (announced first, quiet gap confirmed) to load the costing fix: usage capture
-  now works, rates are per exact model, `status.cost` carries `byModel` / `coverage` / `unpriced` / `rates`.
-- Status-bar extension: **local.claude-gw-status 0.2.2** installed (0.2.1 replaced the one-account bar;
-  0.2.2 removed the extension's own rate table and needs **Reload Window**).
-- Extension auto-updated under us: **2.1.306** is current (2.1.301/305/306 all installed). Probe the
-  bundled `resources/native-binary/claude.exe` of 306 from now on.
+*Re-read from the running system 10-29 21:55 (config.json, status.json, the process, the extensions dir).*
+
+- Running gateway: port 8790, upstream real, pool **`B,C,D` all enabled**, pin **`C`** (`active: "C"`). No `A`
+  in config. B was taken out on 10-26 after `403 org_level_disabled`; it is enabled again now.
+- **Process started 10-26 08:43**, so it runs `gw.mjs` from before `63fe157`: `status.json` has no
+  `cost.periods` yet (the 0.3.0 extension derives the windows itself). Restart when convenient, announced first.
+- Status-bar extension: **local.claude-gw-status 0.3.0** installed (0.2.3 still on disk).
+- Claude Code extension: **2.1.310 and 2.1.312** installed. Probe the newest bundled
+  `resources/native-binary/claude.exe`; the 2.1.305/306 proofs below have not been re-run on 31x.
 - Credential mode: **supported** — `ANTHROPIC_AUTH_TOKEN` is deliberately absent; the local secret
   travels in the `x-gw-secret` header, so the client authenticates to us with its saved claude.ai
   login and stays a subscription session. Managed by `cla-gw activate`, verified by `cla-gw doctor`.
@@ -470,6 +471,27 @@ ONE line: what would this have cost on the API for the past day / week / month /
   fallback already shows correct windows. Restart whenever convenient to move the math gateway-side.
 - `test_statusbar.mjs` now pins the shape BOTH ways: the windows are present, and the audit dump is
   absent (regression guard so the noise cannot creep back).
+
+## 10-29 — public GitHub release (github.com/markmircea/claude-gw, Apache-2.0)
+
+- The public repo is a **fresh single-commit cut** of master's tree on branch **`main`** (remote `origin`). It
+  leaves out this file and `COSTING-PLAN.md`. The built `vscode/*.vsix` are untracked on master too now
+  (gitignored, still on disk; rebuild with `python vscode/pack.py`). Master keeps the full history and stays where work happens. Nothing in history
+  carried a secret (all 28 commits and all six .vsix scanned 10-29), but the boards are internal.
+- README rewritten for strangers: install (`npm install -g .`), quick start, every command, routing, holds,
+  config keys, every file touched, security model, tests. It corrects the old "nothing under `~/.claude` is
+  ever written" (`activate` writes the settings.json env block; `install-slash` writes `commands/`).
+- `npm test` added: the eight offline suites (rule 5).
+- `linux-port` (worktree `../claude-gw-linux`, 3 commits) is **not** merged and not public; the README says
+  Windows only.
+- To publish later master changes, without switching this shared tree:
+  ```
+  git worktree add ../claude-gw-public main
+  cd ../claude-gw-public
+  git checkout master -- .  &&  git rm -q -f HANDOFF.md COSTING-PLAN.md
+  git commit -m "..."  &&  git push origin main
+  cd ../claude-gw  &&  git worktree remove ../claude-gw-public
+  ```
 
 ## CLAIMS
 

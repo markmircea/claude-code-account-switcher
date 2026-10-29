@@ -106,6 +106,9 @@ history is worse than a stale table that admits its date.
 
 ## 5. What the hover should say
 
+> Superseded 10-28 by a one-line hover (extension 0.3.0): see the status note in §7. Kept as the record of the
+> P2 design; the detail below now lives in `cla-gw cost` / `cla-gw prices`.
+
 Built from `status.json` only (no log scan on hover; the gateway adds `byModel`, token totals, `coverage`,
 `unpriced`, `partial` to `status.cost`):
 
@@ -136,9 +139,16 @@ the difference between an estimate and a fake number.
 
 ## 7. Order of work (each step is independently shippable)
 
-**Status as of 10-23 05:00: P0 shipped, and most of P1 came with it. Remaining: the differential probe
-against a real API key, `request-id` visibility for replays, the pre-fix backfill story, and keeping
-probe traffic out of the per-day sums.**
+**Status as of 10-29: P0, P1 (bar `request-id` dedup) and P2 shipped; the backfill row is dropped (see below).
+Still open: (1) the differential probe against a real API key; (2) `request-id` dedup/visibility for replays:
+the id is logged on every record (`gw.mjs`, `requestId`) but `cost` does not dedupe on it yet; (3) keeping
+probe traffic out of the per-day sums: nothing labels or excludes it yet.**
+
+**The hover in §5 was superseded on 10-28 (extension 0.3.0, `63fe157`):** the user found the audit-style hover
+too noisy and asked for one line, so it is now `day · week · month · all-time` (rolling 1/7/30-day windows, not
+calendar) plus one coverage footnote. The by-model, by-account and rate detail moved to `cla-gw cost` and
+`cla-gw prices`. `gw.mjs` now publishes `status.json -> cost.periods`, but the live gateway (started 10-26 08:43)
+predates that commit, so until it is restarted the extension derives the windows from `byDay` itself.
 
 | # | Change | Files | Effort | Status |
 |---|---|---|---|---|
@@ -148,7 +158,8 @@ probe traffic out of the per-day sums.**
 | **P1** | cache 5m/1h split, fast-mode and `inference_geo` multipliers, web-search line item | `src/config.mjs` | ~40 lines | **done** `31512fc` |
 | **P1** | `request-id` dedup, `close`/`error` double-log guard, exclude `count_tokens` from cost | `src/gw.mjs` | ~25 lines | **partial** — double-log guard and `count_tokens` done; `request-id` dedup/visibility not |
 | **P2** | `status.cost` gains `byModel`/tokens/coverage/partial; hover layout above; stale-rates ⚠ | `src/gw.mjs`, `vscode/extension.js` | ~60 lines | **done** `1d56f5c` (extension 0.2.2) |
-| **P2** | `--backfill` from the log tail (records before capture worked are simply absent — say so, do not reconstruct) | `src/cli.mjs` | small |
+| **P2** | `--backfill` from the log tail (records before capture worked are simply absent — say so, do not reconstruct) | `src/cli.mjs` | small | **dropped** — cannot be reconstructed; the blind spot is named instead (`b1c9665`, below) |
+| **P2** | hover reduced to one line of rolling cost windows; `status.cost.periods` | `src/gw.mjs`, `vscode/extension.js` | small | **done** `63fe157` (extension 0.3.0; gateway restart pending) |
 
 **Shipped 10-23 08:30 (found while auditing the shipped P0/P1):** `cla-gw cost --days 1` reported "31 priced
 of 31 costable" — fully covered — for a window holding **1,171** served responses. 1,140 of them predate
@@ -159,7 +170,7 @@ blind spot and the date capture begins from, `status.json -> cost.coverage.blind
 prints `>=` when anything went unpriced — blind, a cut stream, or an unpriced model. `cost --days 1` now
 reads `total at list: >=$7.15`, which is the honest reading of a day metered only from 04:30. This makes the
 `--backfill` row above unnecessary as a *feature*: the answer is that the history cannot be reconstructed,
-and the tool now says so in three places instead of leaving the reader to guess. open |
+and the tool now says so in three places instead of leaving the reader to guess.
 
 Board rules that apply when this is built: claim `src/config.mjs`, `src/gw.mjs`, `src/cli.mjs`,
 `vscode/extension.js` in HANDOFF first; **`gw.mjs` changes need a gateway restart — announce it**, since a

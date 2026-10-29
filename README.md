@@ -1,329 +1,359 @@
 # claude-gw
 
-A localhost gateway that sits between Claude Code (CLI **and** the VS Code extension) and
-`api.anthropic.com`, re-signing inference with whichever account you select. Phase 2: manual
-selection, one account, no failover yet.
+A local gateway for [Claude Code](https://code.claude.com) that serves its requests from a **pool of your
+Claude accounts**. When the account in use hits its 5-hour or weekly usage limit, the next request goes to
+another account, before a single token has streamed, so the chat keeps going instead of stopping at
+"usage limit reached".
 
-Design and rationale live in [`../PLAN.md`](../PLAN.md). This README is operations only.
+It works for both the Claude Code CLI and the VS Code extension, with no change to Claude Code itself: Claude
+Code is pointed at `http://127.0.0.1:8790` through its documented `ANTHROPIC_BASE_URL` setting.
 
-## What it is for
-
-Anthropic's Claude Code holds exactly **one** credential per config dir and never hot-reloads
-auth, so switching accounts normally means an interactive `/login`. This gateway keeps every
-account permanently available and swaps the bearer **per request**, so switching is instant and
-never opens a browser.
-
-## Run it
-
-```powershell
-node src/cli.mjs start      # detached background listener on 127.0.0.1:8790
-node src/cli.mjs status
-node src/cli.mjs health     # per-account quota state: utilisation, reset time, parked?
-node src/cli.mjs ls
-node src/cli.mjs use A      # pin an account (or: use none -> first enabled)
-node src/cli.mjs disable B  # take out of rotation (credential kept) — instant, mid-session
-node src/cli.mjs enable  B
-node src/cli.mjs add B      # provision another account (opens a browser; see below)
-node src/cli.mjs forget B --yes   # delete the LOCAL entry. NOT a revoke. Guarded by --yes
-node src/cli.mjs statusline # prints the settings.json snippet for the account indicator
-node src/cli.mjs stop
+```
+Claude Code (CLI / VS Code panel)
+        │  ANTHROPIC_BASE_URL=http://127.0.0.1:8790
+        ▼
+   claude-gw  ── picks an account, swaps the credential on /v1/messages, reads the quota headers
+        │
+        ▼
+ api.anthropic.com
 ```
 
-## Adding an account
+- **Pure Node.js, zero dependencies.** One process, loopback only.
+- **Windows** today (the credential vault, autostart and notifications use PowerShell and DPAPI).
+- Every routing rule below is covered by an offline test suite (`npm test`).
 
-`cla-gw add <label>` runs `claude setup-token` in an **isolated config dir** (your real login is
-never touched), prints the browser URL, and vaults the resulting 1-year inference-only token via
-DPAPI. It then tries to confirm the token belongs to a *different* account than the ones you
-already have — an accidental second login as the same account adds no capacity, and that check is
-what catches it. If the token is inference-only and cannot report its identity, it says so plainly
-instead of guessing, and you confirm in the browser.
+## Contents
 
-**Use a private browser window.** The OAuth page hands back whichever Google account the browser is
-already signed into, so "logging in as account B" silently re-authenticates as A otherwise.
+- [What it does](#what-it-does)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Commands](#commands)
+- [How routing works](#how-routing-works)
+- [Riding out a limit: auto-resume and the long hold](#riding-out-a-limit-auto-resume-and-the-long-hold)
+- [Seeing which account is serving](#seeing-which-account-is-serving)
+- [What the traffic would have cost on the API](#what-the-traffic-would-have-cost-on-the-api)
+- [Configuration](#configuration)
+- [Files it reads and writes](#files-it-reads-and-writes)
+- [Security model](#security-model)
+- [Tests](#tests)
+- [Known limits](#known-limits)
+- [License](#license)
 
-If the automated flow cannot drive `setup-token` non-interactively, print the manual command with
-`cla-gw add <label>` (it is shown on failure) and finish with `cla-gw add <label> --paste`.
+## What it does
 
-## Go live (and come back)
+**Account pool and failover**
+- Keeps any number of accounts ready and swaps the credential **per request**, so switching is instant and
+  never opens a browser (Claude Code itself holds one login and needs `/login` to change it).
+- Account `A` is the login Claude Code already has. More accounts are added with `cla-gw add <label>`, which
+  runs `claude setup-token` in an isolated config directory and stores the token encrypted with Windows DPAPI.
+- A request that gets a quota `429` is replayed on the next account **before any of the response has reached
+  the client**, so the request that hits the limit is still answered. Once the first byte of a stream is sent,
+  it is never retried (that would duplicate text and double-bill).
+- **Sticky routing:** traffic stays on one account until a window actually blocks it. High usage alone never
+  switches, because the prompt cache is per account and every switch re-sends the whole conversation uncached.
+
+**Telling limits apart**
+- Distinguishes three kinds of `429`: a full 5h/weekly window (park the account until its *last* blocked window
+  clears), a limit on one model only (gate that model on that account, starting at 15 minutes, and keep the
+  account), and an opaque error with no quota headers (park for 60 s, or `retry-after` up to 15 minutes).
+- Detects an account that cannot serve at all, for example one that needs you to accept updated terms on
+  claude.ai, parks it and tells you what to click. `cla-gw check` probes every account with a one-token request.
+- Learns quota state for free from the `anthropic-ratelimit-unified-*` headers on every response. Nothing is
+  polled, which matters because a `setup-token` cannot read the usage endpoint at all.
+- Spots two "accounts" that are really the same one (same organisation id) and says so.
+
+**Keeping chats alive across a limit**
+- With every account blocked, it forwards the real `429` with the reset time rewritten to **the earliest
+  reopening in the pool** (never later than upstream said), so Claude Code's own "continuing automatically at
+  …" resumes the chat at the right moment.
+- **Short hold:** if the pool reopens within seconds, the request is held and then served.
+- **Long hold** for the VS Code panel, which never arms that auto-resume: the stream is opened, kept alive with
+  pings, and the real answer is spliced in when an account reopens (up to 10 minutes by default).
+
+**Visibility and control**
+- `cla-gw health`: per-account utilisation, reset times, park reason, model gates.
+- A Claude Code status line that names the account serving **this** conversation.
+- A small VS Code extension that shows every account in the status bar, plus the API-equivalent cost.
+- `/switch` inside Claude Code, or `cla-gw switch`, to pick the serving account by hand.
+- Desktop popups when the gateway switches accounts, when a blocked pool reopens, and when an account needs
+  terms accepted.
+- `cla-gw audit routing` checks the real traffic log against the routing rules.
+- `cla-gw cost` prices the traffic at API list rates per model, day and account, and reports how much of the
+  traffic it could price.
+
+## Requirements
+
+- **Windows 10/11** with Windows PowerShell 5.1 (built in).
+- **Node.js 20+**.
+- **Claude Code** (CLI and/or the VS Code extension), signed in. `cla-gw add` runs
+  `%USERPROFILE%\.local\bin\claude.exe` (where the native installer puts it); set `CLAUDE_BIN` if yours is
+  elsewhere. `cla-gw run` uses `claude` from `PATH`.
+- Python 3, only to build the VS Code status-bar extension.
+
+## Install
 
 ```powershell
-node src/cli.mjs activate      # sets the vars at USER scope + starts the gateway + installs logon autostart
-node src/cli.mjs doctor        # first thing to run when anything looks broken
-node src/cli.mjs deactivate    # removes the vars, the startup entry, stops the gateway
-node src/cli.mjs activate --legacy   # old credential model (ANTHROPIC_AUTH_TOKEN) - works, no auto-resume
+git clone https://github.com/markmircea/claude-gw.git
+cd claude-gw
+npm install -g .       # puts `cla-gw` on PATH (no dependencies are downloaded)
+npm test               # offline suites, a few seconds, touch nothing live
 ```
 
-**The credential slot is deliberately left empty.** `ANTHROPIC_AUTH_TOKEN` is what Claude Code calls a
-*gateway credential*, and while it is set the client treats the session as a billed-API session and
-**turns off its own "wait for the claude.ai usage limit to reset, then continue the task" feature**
-(docs: *"While a gateway credential variable or apiKeyHelper is active, the subscription's usage
-limits don't apply"*). So supported mode sets only:
+`node src/cli.mjs <command>` works everywhere `cla-gw <command>` is shown.
+
+## Quick start
 
 ```powershell
-$env:ANTHROPIC_BASE_URL       = "http://127.0.0.1:8790"
-$env:ANTHROPIC_CUSTOM_HEADERS = "x-gw-secret: <local secret>"   # our shared secret, not a credential
-# ANTHROPIC_AUTH_TOKEN must be ABSENT - doctor fails if it is present
+cla-gw start           # background listener on 127.0.0.1:8790; creates the config on first run
+cla-gw add B           # enrol a second account (prints a sign-in URL; use a PRIVATE browser window)
+cla-gw check           # one 1-token request per account: can each one actually serve?
+cla-gw activate        # point Claude Code at the gateway (user env vars + settings.json) and autostart it
+cla-gw doctor          # verify the whole chain; run this first whenever something looks wrong
 ```
 
-The client then authenticates **to us** with its saved claude.ai login (proved on 2.1.305: it sends
-its own OAuth bearer with `anthropic-beta: …,oauth-2025-04-20,…`), the session stays a subscription
-session, and claude-gw still re-signs `/v1/messages` with B or C. Consequences:
+Then **open a new terminal and fully restart VS Code**. Running processes keep their old environment, and
+this is the most common reason it "didn't work".
 
-- Only `/v1/messages*` is re-signed. `/v1/models` and anything account-shaped keeps the client's own
-  credential, because a `setup-token` is inference-only and 403s on those endpoints.
-- The login must exist and be readable: `activate` refuses without it, `doctor` checks it.
-- `/usage` now reports **that login's** windows, not the serving account's. The status bar and
-  `cla-gw health` remain the truth.
+On first start the pool contains only `A`, your existing Claude Code login. Use a private browser window for
+`cla-gw add`: the sign-in page hands back whichever account the browser is already signed into, so otherwise
+"adding B" silently re-enrols A. The gateway then catches the duplicate by its organisation id.
 
-User scope is deliberate (D-6): the VS Code extension spawns its **own bundled `claude.exe`**, so
-shell-only exports would cover the terminal and miss the extension. Three consequences, all real:
+If `setup-token` cannot be driven automatically, `cla-gw add <label>` prints the manual command; finish with
+`cla-gw add <label> --paste`. Record which address an account belongs to with `cla-gw email <label> <addr>`
+(a setup-token cannot report its own email).
 
-- **Restart VS Code fully, and open a new terminal.** Running processes keep the old environment; this
-  is the #1 "it didn't work".
-- `ANTHROPIC_BASE_URL` at user scope affects **every** process you start, not just Claude Code.
-- If the gateway is down, Claude Code cannot reach the API at all — hence the Startup entry, and
-  `doctor` checking for it. `cla-gw activate --no-startup` opts out of autostart.
+To undo everything: `cla-gw deactivate` removes the environment variables, the settings.json keys and the
+autostart entry, and stops the gateway. To run one session that bypasses the gateway: `cla-gw run -- -p "hi"`.
 
-Verified live: a brand-new process with the persisted vars ran `claude -p` through the gateway and the
-log recorded `B 200 lowest-pressure-skipping-restricted` — A was restricted, so B served it.
+## Commands
 
-For one session without the gateway (your real login direct, nothing persistent changes):
+| Command | What it does |
+|---|---|
+| `start` / `stop` / `status` | Run or stop the background gateway; `status` shows the pool, the pin and per-account request counts |
+| `health` | Per-account quota state from real traffic: utilisation, resets, park reason, model gates |
+| `check [labels]` | Live probe: one 1-token request per account. Exit code 1 if any account cannot serve |
+| `ls` | List accounts and their credential kind |
+| `add <label> [--paste\|--auto]` | Enrol an account via `claude setup-token` in an isolated config dir. A one-token probe runs first: a rejected token is not added, and an account that cannot serve yet (e.g. terms not accepted) is added disabled |
+| `email <label> <addr>` | Record the account's email address (shown by `ls`, `health`, the status bar) |
+| `enable <label>` / `disable <label>` | Put an account in or out of rotation, instantly, without deleting it |
+| `forget <label> --yes` | Delete the local entry and its vaulted token. **Not** a revoke: revoke at claude.ai if needed |
+| `switch [label\|number\|next\|off]` | Pick the serving account by hand, with the state you need to choose; `off` returns to automatic |
+| `use <label>\|none` | Pin an account (`none` = automatic) |
+| `install-slash [name]` | Install `/switch` into `~/.claude/commands` (never overwrites a different file) |
+| `activate [--no-startup\|--legacy]` | Set the user env vars and settings.json env block, start the gateway, install the logon autostart |
+| `deactivate` | Undo `activate` and stop the gateway |
+| `doctor` | Check env vars, settings, login, gateway and autostart; exit code 1 on any failure |
+| `run -- <claude args>` | One Claude session with the gateway variables removed (your login, direct) |
+| `env` / `clear-env` | Print PowerShell lines that set or clear the variables for the current shell only |
+| `statusline` | Print the `statusLine` snippet for `~/.claude/settings.json` (it does not edit the file) |
+| `cost [--days N]` / `prices` | API-equivalent cost per model, day and account, with coverage / the rate table behind it |
+| `audit routing [--hours N]` | Judge the real traffic log against the routing rules; exit code 1 on a violation |
+| `reset-state` | Clear learned quota state (the running gateway picks it up without a restart) |
+| `notify` | Show a test notification |
+
+## How routing works
+
+Every `/v1/messages` response, success or error, carries the account's quota state in
+`anthropic-ratelimit-unified-{5h,7d}-{utilization,status,reset}` and `retry-after`. The gateway records it per
+account in `accounts_state.json` and routes on it:
+
+1. **Stay on the current account** while it can serve, however high its usage.
+2. **A full window moves traffic.** A quota `429` parks the account until its *last* blocked window clears
+   (a 5h window that refills tonight does not help if the weekly one is full until Friday), and the request is
+   replayed on the least-used open account, which then becomes current.
+3. **A model gate is a detour, not a switch.** A `429` whose headers show nothing rejected means that model is
+   limited on that account. The model is gated there for 15 minutes, growing to 1 hour and then 4 hours if it
+   keeps refusing (any success clears it). The request goes elsewhere for that model only, and the current
+   account stays current.
+4. **A headerless blip parks for 60 s** (or for `retry-after`, capped at 15 minutes), never for days. Parking
+   long on (3) or (4) once removed a healthy account from the pool for days.
+5. **Everything blocked:** the request goes to whichever account reopens soonest, and the real `429` is passed
+   through with the pool-corrected reset time. The gateway never invents an error.
+6. **An empty rotation fails fast** with `503 empty-rotation` instead of hanging into the client's retry ladder.
+
+`overage-status: rejected` on a response is **not** treated as a capacity signal: it appears on successful
+responses too and only means extra-usage purchase is off.
+
+Only `/v1/messages*` is re-signed. In the default mode every other path (model listing, account calls) keeps the
+client's own credential, because a setup-token is inference-only and is refused there. In `--legacy` mode the
+client sends the local secret instead of its login, so there is no client credential to keep.
+
+## Riding out a limit: auto-resume and the long hold
+
+**Terminal chats.** When the client's own credential slot is left empty (the default mode, see
+[Security model](#security-model)), Claude Code treats the session as a subscription session. When it hits a
+limit it shows `Usage limit reached · continuing automatically at …`, waits, and sends the continuation itself.
+The gateway's part is making that countdown describe **the pool**: it rewrites only the reset epochs and
+`retry-after` in the `429` to the earliest reopening across all accounts. Status, body and error type stay as
+upstream sent them, and it never makes a wait longer.
+
+**Short hold** (`holdMaxMs`, default 45 s): if the pool reopens within that time, the request is held and then
+served, instead of starting a wait that could be skipped.
+
+**VS Code panel: the long hold.** The panel runs Claude Code headless, and in that mode it does **not**
+auto-resume after a limit. So for streaming requests, if the pool reopens within `holdStreamMaxMs` (default
+10 minutes), the gateway answers `200` at once, sends an SSE `ping` every 20 s, and splices the real upstream
+response into the same stream when an account opens. The turn never ends. The ceiling is 10 minutes because the
+client abandons a held stream at about 900 s; past the ceiling the real `429` is passed through straight away,
+so an interactive chat can still arm its own wait.
+
+It cannot bring back a panel chat you interrupted, a window you closed, or a laptop that slept through the
+reset.
+
+## Seeing which account is serving
+
+Claude Code's own `/usage` and account chip ignore the base-URL override, so they keep showing your login, not
+the account that served the request. The gateway's views are the truthful ones:
+
+- **`cla-gw status`** and **`cla-gw health`**.
+- **Status line** (terminal): run `cla-gw statusline` and add the printed block to `~/.claude/settings.json`. It
+  shows `gw→C 5h 51% 7d 87% [B,C,D]` for the conversation you are in (a `~` before the label means inferred
+  rather than observed). When the whole pool is full it adds `| all full, D opens 06:00`.
+- **VS Code status bar** (the panel draws no status line). Build and install the extension in `vscode/`:
+
+  ```powershell
+  python vscode/pack.py                                        # writes vscode/claude-gw-status-<version>.vsix
+  code --install-extension vscode/claude-gw-status-0.3.0.vsix --force
+  ```
+
+  Then run **Developer: Reload Window**. The bar shows the whole pool:
+
+  ```
+  gw: ✓ C 51%/87% · B ?/9% · D ?/40% · ≥$76.17 api
+  ```
+
+  ✓ marks the serving account, the numbers are 5h/7d utilisation (`?` = not seen since its window reset), `⛔`
+  plus a time means blocked until then, `⚠terms` means a person has to accept terms on claude.ai, `off` means
+  disabled, `⏳ N held` counts chats being held for a reopening, and `claude-gw DOWN` appears in red if the
+  gateway stops. The hover has a table per account (email, status,
+  resets, last seen) and the cost for the past day, week, month and all time. Clicking runs `cla-gw health`.
+- **`/switch`**: `cla-gw install-slash` adds a `/switch` command to Claude Code. `/switch` lists the pool,
+  `/switch c` or `/switch 2` pins an account, `/switch next` moves to the next open one, `/switch off` returns
+  to automatic. The switch is plain shell run before the model reads anything, and the model cannot invoke it
+  on its own.
+
+## What the traffic would have cost on the API
+
+A subscription is flat-rate, but the gateway sees every token, so it prices them at API list rates:
 
 ```powershell
-node src/cli.mjs run -- -p "hi"
+cla-gw cost --days 7    # per model, per day, per account, in tokens and dollars, with coverage
+cla-gw prices           # the rate table and the date it was copied
 ```
 
-**Deleting the three variables is the kill switch**; `deactivate` does it for you.
+- Rates are keyed by **exact model id** in a dated table (`PRICES_AS_OF` in `src/config.mjs`). A model the table
+  does not know is reported as **UNPRICED**, never guessed.
+- Multipliers come from the response itself: cache-write TTL (5m vs 1h), cache reads, fast mode, US-only
+  inference, long-context tiers. Web searches are priced per search; web fetches are counted but not priced.
+- Every total says how much of the traffic it covers (`N priced of M`). Streams cut off before their final
+  usage count make the figure a floor, shown as `≥`.
+- Override or add rates in `config.json` under `"prices"`.
 
-## Credentials: who owns what
+## Configuration
 
-| Account | Credential | Refreshed by |
+`%LOCALAPPDATA%\claude-gw\config.json` is created on first start and **re-read on every request**, so edits
+apply without a restart.
+
+| Key | Default | Meaning |
 |---|---|---|
-| `A` (`kind: cli-credential`) | `~/.claude/.credentials.json` | **the Claude Code CLI only.** The gateway opens this read-only and never writes it |
-| `B`… (`kind: vault`) | DPAPI blob in `%LOCALAPPDATA%\claude-gw\vault\` | nothing — `setup-token` values do not refresh; re-add at ~365 days |
+| `host`, `port` | `127.0.0.1`, `8790` | Listen address (loopback only) |
+| `upstream` | `https://api.anthropic.com` | Where requests go |
+| `secret` | random | Local shared secret clients must send; generated on first run |
+| `secretHeader` | `x-gw-secret` | Header that carries the secret |
+| `swapInferenceOnly` | `true` | Re-sign only `/v1/messages*` |
+| `active` | `null` | Pinned account label; `null` = automatic |
+| `holdMaxMs` | `45000` | Short silent hold when the pool reopens within this many ms; `0` disables |
+| `holdStream` | `true` | Long hold for streaming requests (the VS Code panel) |
+| `holdStreamMaxMs` | `600000` | Long-hold ceiling; keep it under the client's ~900 s abandon point |
+| `accounts` | `[A]` | `{ label, kind: "cli-credential" \| "vault", enabled, identity }` |
+| `prices` | none | Per-model or per-family rate overrides for `cost` |
 
-The CLI guards that file with a lockfile + compare-and-swap write and assumes it is the sole
-writer. An external process refreshing the same chain risks corrupting it and logging you out —
-hence the split. Do not add a second writer.
+`CLAUDE_GW_DATA_DIR` moves the `%LOCALAPPDATA%\claude-gw` files below to another directory (the tests and
+probe harnesses use it); the `~/.claude` files, environment variables and Startup entry are not affected.
+`CLAUDE_GW_NO_NOTIFY=1` suppresses popups. `CLAUDE_BIN` overrides the `claude.exe` that `add` runs.
 
-Vault secrets are passed to PowerShell over **stdin**, never as a command-line argument (arguments
-are visible to every other process). Decryption happens once and is cached; per-request subprocess
-spawns would add hundreds of ms to every call. DPAPI `CurrentUser` protects the token **at rest** —
-it does not protect it from a process already running as you.
+## Files it reads and writes
 
-## How switching works
+| Path | Purpose |
+|---|---|
+| `%LOCALAPPDATA%\claude-gw\config.json` | Configuration and account list |
+| `%LOCALAPPDATA%\claude-gw\vault\<label>.dpapi` | Enrolled tokens, DPAPI-encrypted (CurrentUser) |
+| `%LOCALAPPDATA%\claude-gw\provision\<label>\` | The isolated Claude config dir `add` runs `setup-token` in |
+| `%LOCALAPPDATA%\claude-gw\accounts_state.json` | Learned quota state per account |
+| `%LOCALAPPDATA%\claude-gw\status.json` | Live snapshot for the status line and the VS Code extension |
+| `%LOCALAPPDATA%\claude-gw\gateway.jsonl` | Request log: paths, statuses, accounts, timings, token counts. Never tokens or secrets |
+| `%LOCALAPPDATA%\claude-gw\gateway.pid` | PID of the running gateway |
+| `~/.claude/.credentials.json` | Account `A`: Claude Code's own login. **Read only**, never written |
+| `~/.claude.json` | Read only, to show which account Claude Code is signed in as |
+| `~/.claude/settings.json` | `activate` adds three `env` keys (one-time backup `settings.json.claude-gw.bak`); `deactivate` removes them |
+| `~/.claude/commands/switch.md` | Written by `install-slash` only |
+| User environment variables | `CLAUDE_CODE_USE_GATEWAY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS` (set by `activate`; `--legacy` sets `ANTHROPIC_AUTH_TOKEN` instead of the header); `deactivate` clears all four |
+| Startup folder `claude-gw.cmd` | Starts the gateway at logon (`activate --no-startup` skips it) |
 
-Every `/v1/messages` response — success or error — carries the account's quota state:
-`anthropic-ratelimit-unified-{5h,7d}-{utilization,status,reset}`, `retry-after`, `representative-claim`.
-The gateway records it per account in `accounts_state.json`, so nothing is polled (which matters:
-a vaulted `setup-token` gets `403 … user:profile` from the usage endpoint and cannot be polled at all).
+## Security model
 
-- **Either window being full triggers the switch.** A 429 on the serving account parks it and replays
-  the request on the next account *before a single token streams to you*, so the request that hits the
-  limit is still served. Replaying is safe only there: a rejected attempt cost nothing, and once the
-  first SSE token is on the wire we never retry (double-billing, duplicated text).
-- **An account is usable again when its LAST rejected window clears**, not the first. A's 5h refills
-  tonight; its weekly runs to Oct 16, so A is dead until Oct 16.
-- **All accounts restricted → route to whoever reactivates soonest**, and pass the real 429 plus its
-  countdown through rather than inventing an error.
-- **Sticky: switch ONLY on a full window.** Traffic stays on the account in use (`activeAt` in
-  `accounts_state.json`) however high its usage, and moves only when a 5h or weekly window blocks it.
-  The new account then stays current until it is blocked in turn. Usage alone never switches because
-  the prompt cache is per account: every switch resends the whole conversation uncached. A model gate
-  or a headerless blip gets a one-request **detour** that leaves the current account unchanged.
-- **Not all 429s are quota — there are three shapes, and telling them apart is the whole game:**
-  1. **quota rejection** — a window status says `rejected`, with reset epochs / `retry-after` → park the
-     account until its last rejected window clears;
-  2. **model-level gate** — headers present, *nothing* rejected. Observed on B: Sonnet rejected while
-     B's own headers read `7d 80% allowed_warning`, and the **same token served Haiku seconds later**.
-     So the *model* is gated, not the account: it gets a 15-minute model gate and the account stays in
-     the pool. Selection prefers an ungated account for that model, and never strands the request.
-  3. **headerless blip** — the opaque `{"message":"Error"}`, no quota info → 60s park (`retry-after`
-     honoured when present), never a week.
-  Parking long on (2) or (3) once removed a healthy account from the pool for days, which then looked
-  like "both accounts are exhausted". `cla-gw health` prints `MODEL-GATED (…)` per account.
-- **`overage-status: rejected` is not a capacity signal.** It appears on *successful* responses too;
-  it just means extra-usage purchase is off (`out_of_credits` / `org_level_disabled`). Reading it as
-  "out of capacity" is one reason a live pool was misread as empty.
-- **You get told:** a Windows toast on switch (throttled per account-pair), the statusline shows the
-  serving account, and `cla-gw health` shows utilisation, reset times and park reason.
-
-`cla-gw notify` fires a test notification. `cla-gw reset-state` clears quota state; the running
-gateway hot-reloads the file, so no restart is needed.
-
-## When both accounts run out: the chats resume themselves
-
-This is Claude Code's own feature, not a rescuer script we wrote. With the credential slot empty (see
-"Go live") a session that hits a usage limit shows
-`Usage limit reached · continuing automatically at 3:10am · esc to cancel`, waits, and at the reset
-**sends the continuation itself**. Proven end to end on 2.1.305 against a stand-in upstream: stopped at
-10:06:30, resumed itself at 10:07:28 (that ~60s is its own jitter) with nobody typing. `esc` cancels
-that chat's resume; a chat you interrupted before the limit stays where you left it.
-
-What the gateway adds is making the countdown describe **the pool**, because the client has no idea a
-second account exists:
-
-- **quota shim** — a waiting client arms a timer from the reset epoch in the 429's headers and stops
-  asking. If the refusing account reopens at 04:00 but its mate reopens at 03:10, we rewrite *only*
-  those reset epochs and `retry-after` to the earlier time. Statuses, body, status code and error type
-  stay exactly as upstream sent them, and the shim **never lengthens a wait**. Logged as `quotaShim`.
-- **bounded hold** (`holdMaxMs`, default 45s) — if the pool refuses but reopens within seconds (last
-  night: C filled 1:02, B 1:03), the request is held and then served instead of handing over a limit
-  message that would start a wait we could have skipped. A reset further out than the ceiling fails
-  fast, exactly as before; a chat is never held open for hours. Kept deliberately short now that the
-  **long hold** below exists: a minutes-long *silent* hold is the riskier way to buy the same wait.
-- `probe_upstream.mjs` / `probe_limit.mjs` stand in for api.anthropic.com and answer whatever
-  credential arrives, so this whole flow can be rehearsed in six minutes for **zero** quota and with
-  nothing live touched. Re-run it after any Claude Code update — this is the feature most likely to be
-  silently regressed by an update or by someone re-adding `ANTHROPIC_AUTH_TOKEN`.
-
-### The VS Code extension panel does not get that feature — the long hold is its substitute
-
-The panel drives its own bundled `claude.exe` headless (`--input-format/--output-format stream-json`).
-In that shape a usage limit produces `rate_limit_event` then a `result`, and the process then sits
-there: **it never arms the wait above.** Proven on 2.1.305 and again on 2.1.306 (7 minutes idle after
-the refusal, one request total), and it is not a setting — `autoContinueAtUsageLimit` exists in the
-settings schema and being `true` changes nothing on the headless path. So for a panel chat the only way
-to survive a limit is to never let the refusal reach the client:
-
-- **long hold** (`holdStream`, on by default, live since 21 Oct) — if the pool refuses but reopens
-  within `holdStreamMaxMs`, the gateway commits the stream (200 + SSE), sends a `ping` immediately and
-  every 20 s, then splices the real upstream frames into that same stream when the window opens. The
-  turn never ends and nobody re-types. The refusal's quota headers ride along, pool-corrected, so the
-  client still shows an honest countdown: `rate_limit_event` appears *and* the turn completes.
-  Proven against the extension's own 2.1.306 binary at **236 926 ms** and **695 421 ms** held, no abort.
-- The client's `x-stainless-timeout: 600` is **not** a hold ceiling — it is time-to-first-*response*, and
-  a committed 200 + ping satisfies it. A 695 s hold sailed past it.
-- The ceiling is deliberately **5.5 h**, not "as long as possible": a 5 h window can legitimately be
-  hours out, but anything further means a *weekly* window is the blocker, and no chat should be parked
-  open for days. Past the ceiling the real 429 passes through and the panel shows the limit honestly.
-- What it cannot do: a panel chat you interrupted before the limit, a window you closed, or a laptop
-  that slept through the reset. There is no gateway-side way back into a closed panel transcript.
-
-```powershell
-node src/probe_long_hold.mjs --selftest        # 20 s: harness plumbing only
-node src/probe_long_hold.mjs --window 240      # the real panel binary, 4-minute hold
-node src/probe_long_hold.mjs --window 700      # real scale (~12 min), still zero quota
-```
-
-`probe_long_hold.mjs` drives the **extension's own** `claude.exe` against a **throwaway gateway** on its
-own port with its own scratch data dir, upstream pointed at the stand-in. The live gateway, its config,
-vault, log and every other chat on the machine are never opened. Note the trap it works around: the
-`env` block in `~/.claude/settings.json` **overrides the process environment**, so repointing a probe by
-setting `ANTHROPIC_BASE_URL` in the shell silently talks to the live gateway instead. Use
-`--settings <file>`, and confirm the request shows up in `.probe/requests.jsonl` before believing a result.
-
-```powershell
-node src/probe_upstream.mjs start --detach      # stand-in on 127.0.0.1:8791
-node src/probe_limit.mjs arm --reset-in 360     # "out of usage", heals in 6 minutes
-node src/probe_limit.mjs launch --variant B --vscode   # throwaway window, no quota, no live config
-node src/probe_upstream.mjs selftest            # prove the 429/200 shapes without a client
-node src/probe_upstream.mjs stop
-```
-
-## Quota state and routing
-
-Every `/v1/messages` response — success or 429 — carries the account's live quota state in headers:
-`anthropic-ratelimit-unified-{5h,7d}-{utilization,status,reset}`, `retry-after`, `representative-claim`,
-`overage-*`, and `anthropic-organization-id`. The gateway records all of it per account in
-`accounts_state.json`. Nothing is polled, which matters because **a vaulted `setup-token` cannot read
-`/api/oauth/usage` at all** (`403 … does not meet scope requirement user:profile`) — headers are the
-only quota signal available to it, and they are free.
-
-A 429 parks that account until *its own* reset epoch, and traffic moves to the least-used free account
-(`max(5h, 7d)`), which stays current until it is blocked in turn. If every account is parked, the gateway still forwards to whichever
-frees up soonest and passes the real 429 through — it never invents an error. The org id in those
-headers is also how a token with no `user:profile` scope gets identified: two accounts sharing an org
-are the same account, and `cla-gw ls` says so.
-
-## Which account is serving me?
-
-`/usage` and the account chip bypass the base-URL override, so they always report the pinned
-account. The only truthful indicator is:
-
-- `cla-gw status` — pool, pin, per-account request counts
-- `cla-gw statusline` → add the printed `statusLine` block to `~/.claude/settings.json`; it renders
-  `gw→A [A,B]` for the conversation you are in (keyed on `x-claude-code-session-id`). `~` prefix
-  means inferred rather than observed for that session. **I did not edit your settings.json**.
-- The VS Code **Claude Code panel draws no `statusLine`** (and mods cannot draw there yet), so
-  `vscode/` holds a tiny extension that puts **every account in the pool** in the window's status bar —
-  `gw: ▸D 28%/25% · B ?/68% · C ⛔04:00 AM` (`▸` serving, `⛔` blocked until, `⚠terms` needs a human,
-  `off` disabled) — plus the day's API-equivalent cost, a hover table (emails, resets, per-account and
-  per-model cost, the rate rows used), and a red `claude-gw DOWN` if the gateway stops. Rebuild and
-  install: `python vscode/pack.py` then `code --install-extension vscode/claude-gw-status-0.2.2.vsix --force`,
-  then **Developer: Reload Window**.
-
-## What this traffic would have cost on the API
-
-The subscription is flat; the gateway sees the tokens. So it prices them at list, which is the only
-honest way to see what the rationing is actually worth.
-
-```powershell
-cla-gw cost [--days N]   # per model, per day, per account, in tokens and dollars, + coverage
-cla-gw prices            # the rate table behind those numbers, with the date it was copied
-```
-
-- Rates are keyed by **exact model id** (dated table in `src/config.mjs`, `PRICES_AS_OF`), because the
-  multipliers are not constant — a cache hit is 0.1x base input on most models but 0.05x on
-  `claude-opus-5-5` / `sonnet-5-5`. A model the table does not know is reported **UNPRICED**, never
-  priced by guess.
-- Multipliers are read off the response, not assumed: cache TTL (`5m` write 1.25x vs `1h` write 2x),
-  fast mode (a different price list), `inference_geo: "us"` (1.1x), Haiku 5.5's >100k tier.
-- Web search is billed per search ($10/1,000) when `usage` reports it. Code execution is counted but
-  deliberately **not** priced (it bills by execution time).
-- **`cla-gw cost` prints coverage**: `N priced of M costable responses`. A total that does not say how
-  much traffic it is missing is not a total — an earlier version of this feature priced 0 of 2,002
-  responses while its tests were green, because the test fixture was a made-up `usage` shape the
-  scanner could read and real ones it could not.
-- Streams cut off before their final output count make the figure a **floor**, shown as `>=`.
-- Override or extend rates per model or family in `config.json -> "prices"`.
+- **Loopback only**: binds to `127.0.0.1`, checks the peer address and the `Host` header, and compares the
+  local secret in constant time. The secret is stripped before anything is forwarded.
+- **The credential slot is left empty on purpose.** The local secret travels in a custom header
+  (`ANTHROPIC_CUSTOM_HEADERS: x-gw-secret: …`) and `ANTHROPIC_AUTH_TOKEN` stays unset. If it were set, Claude
+  Code would treat the session as a metered API session and turn off its own wait-and-continue at usage limits.
+  In this mode `doctor` fails if it is present. `activate --legacy` uses the old token mode anyway, without
+  auto-resume.
+- **Account `A`'s credential belongs to Claude Code.** The CLI refreshes `~/.claude/.credentials.json` under its
+  own lock and assumes it is the only writer, so the gateway only ever reads it.
+- **Enrolled tokens** are 1-year, inference-only `setup-token`s, encrypted with DPAPI for the current Windows user.
+  They are passed to PowerShell over stdin (never on a command line) and decrypted once per gateway run. DPAPI
+  protects them at rest, not from a process already running as you.
+- `ANTHROPIC_BASE_URL` at user scope affects **every** process you start, not only Claude Code. If the gateway
+  is down, Claude Code cannot reach the API at all: that is why `activate` installs the autostart, and why
+  `doctor` and the red status-bar item exist. `deactivate` (or deleting the three variables) is the off switch.
+- `disable` and `forget` are local. Revoke a token at claude.ai if it was ever exposed.
 
 ## Tests
 
 ```powershell
-node src/smoke.mjs          # 11 checks: auth, host guard, real upstream passthrough, empty rotation
-node src/smoke-sse.mjs      #  7 checks: SSE streams incrementally, no content-encoding/length leaks
-node src/smoke-vault.mjs    # 10 checks: DPAPI round-trip, no plaintext on disk, per-session statusline
-node src/test_selection.mjs # 35 checks: the rotation rules and 429 classification, no network at all
-node src/test_sticky.mjs    #  9 checks: sticky routing end to end, real gateway + fake upstream in a
-                            #            throwaway data dir (free, touches nothing live, no toasts)
-node src/test_replay.mjs    # 10 checks: mid-request failover against a fake upstream (free, deterministic)
-node src/test_quota_surface.mjs # 39 checks: header auth, per-path re-signing, the quota shim, the
-                            #            bounded hold, usage capture off a REAL-shaped SSE stream, and
-                            #            "never hold a reset that is hours away"
-node src/test_costing.mjs   # 39 checks: token capture against usage objects copied verbatim out of
-                            #            captured traffic, and pricing per exact model (TTL split, fast
-                            #            mode, geo multiplier, unpriced-not-guessed)
-node src/test_statusbar.mjs # 26 checks: what the VS Code bar renders, incl. coverage/unpriced/rates —
-                            #            stubs `vscode` and calls the extension's pure render()
-node src/failover_test.mjs  # 11 checks: same against the REAL upstream (costs two tiny completions)
+npm test
 ```
 
-`smoke.mjs` sends **one** tiny request to the real upstream. If the account is at its limit that
-429 is the expected result and costs nothing; otherwise it costs a handful of tokens.
+runs the eight offline suites. Each one uses its own port and a throwaway data directory, so they never touch a
+running gateway, its config or your accounts:
 
-## Guarantees and non-guarantees
+| Suite | Covers |
+|---|---|
+| `test_selection` | Account selection and `429` classification, pure functions |
+| `test_routing_rules` | The routing contract: stickiness, detours, pool-corrected resets |
+| `test_sticky` | Sticky routing end to end: a real gateway against a fake upstream |
+| `test_quota_surface` | Header auth, per-path re-signing, the quota shim, both holds, usage capture from a real-shaped stream |
+| `test_costing` | Token capture from usage objects copied from real traffic, and per-model pricing |
+| `test_statusbar` | What the VS Code bar and hover render (stubs `vscode`, calls the extension's `render()`) |
+| `test_config_safety` | Config writes under live traffic: atomic, and a corrupt file is never clobbered |
+| `test_switch_cli` | `cla-gw switch` reaches every account and explains what a choice costs |
 
-- Loopback-only bind, peer-address check, `Host` validation, timing-safe secret compare. The local
-  secret travels in `x-gw-secret` (or, in legacy mode, the bearer) and is stripped before forwarding.
-- **`ANTHROPIC_AUTH_TOKEN` is a *local* secret, not an Anthropic credential.** Still: do not commit
-  it, do not paste it into logs or issues.
-- The gateway logs to `%LOCALAPPDATA%\claude-gw\gateway.jsonl`: paths, statuses, session ids,
-  timings, byte counts. It never logs tokens, secrets, or `authorization` values.
-- **`disable` is not `revoke`.** There is no server-side revoke in Claude Code; a disabled
-  account's token stays valid until it expires or you revoke it at claude.ai settings.
-- An empty rotation fails fast with an explicit error (`503 empty-rotation`) rather than hanging,
-  because a stall would otherwise turn into the CLI's retry ladder.
-- `/usage` and the account chip bypass the base-URL override, so they keep reporting the pinned
-  account, not the one serving tokens. Until phase 3's statusline lands, `cla-gw status` is the
-  source of truth for which account actually served a request.
-- The extension bundles and auto-updates its own `claude.exe` independently of the CLI. After an
-  extension update, re-run both smoke tests.
+Others need care:
 
-## State
+- `src/test_replay.mjs` and `src/smoke-sse.mjs` point the **running** gateway's `upstream` at a fake server for
+  a few seconds. Run them only when no real chat is using the gateway.
+- `src/smoke-vault.mjs` writes a test entry into the real vault directory.
+- `src/smoke.mjs` and `src/failover_test.mjs` send tiny requests to the real API.
 
-- config: `%LOCALAPPDATA%\claude-gw\config.json` (hot-reloaded per request — no restart needed)
-- log: `%LOCALAPPDATA%\claude-gw\gateway.jsonl`
-- pid: `%LOCALAPPDATA%\claude-gw\gateway.pid`
+`src/probe_*.mjs` are development harnesses. `probe_upstream.mjs` is a stand-in for api.anthropic.com that can
+play "out of usage, reopens in N minutes", so the whole limit/resume flow can be rehearsed against the real
+Claude Code binary without spending quota. `probe_long_hold.mjs` does the same for the VS Code panel's own
+`claude.exe` on a throwaway gateway. Re-run them after a Claude Code update: the client-side behaviour they rely
+on is the part most likely to change.
 
-Nothing under `~/.claude` is ever written by this program.
+## Known limits
+
+- **Windows only** for now: the vault, `activate`/autostart and notifications have no Linux or macOS path yet.
+- Developed and tested against Claude Code 2.1.30x. The auto-resume and long-hold behaviour depends on how the
+  client handles `429`s, which can change between releases.
+- `setup-token`s do not refresh. Re-add an account after about a year.
+- Claude Code's `/usage` and account chip keep reporting your own login, not the serving account.
+- The VS Code panel cannot be resumed by the gateway once the client has ended the turn.
+
+## License
+
+[Apache License 2.0](LICENSE).
+
+claude-gw is an independent project and is not affiliated with or endorsed by Anthropic.
