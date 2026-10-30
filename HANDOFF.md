@@ -556,6 +556,27 @@ ONE line: what would this have cost on the API for the past day / week / month /
   - **hesreallyhim/awesome-claude-code** (57k stars): needs either 14 days since the first commit plus later commits
     (from **11-12**) or 100 stars. The submission must be made by a human through the web issue form; a PR or an
     agent-made submission risks a ban.
+- **npm package `claude-code-account-switcher` 0.2.0 (10-30)**:
+  - package.json is publishable with a `files` whitelist: no private notes, tests, images or built .vsix (34
+    files, 109 KB). `test_package.mjs` packs it, installs it into a prefix with a space in its path, and runs the
+    installed `cla-gw`.
+  - New `cla-gw install-extension`: builds the .vsix in Node (`src/vsix.mjs`, written by Pi); `vscode/pack.py` is
+    gone. VS Code accepted the Node build: this machine's extension went 0.3.0 → 0.3.1.
+  - Fixed: `cli.mjs` took its folder from `URL.pathname`, so `cla-gw start` failed under any path with a space.
+  - **Publish:**
+    1. `git fetch`. The user edits README on GitHub: 10-30, the title commit `3a5f3d4`. Rebase main onto it and copy
+       the edit into master.
+    2. Run the main procedure above.
+    3. In that main worktree, `node src/test_package.mjs`, then `npm publish` as the user (`npm login` first).
+    4. Bump `version` and make a matching GitHub release.
+  - **CRLF trap:** this repo has `core.autocrlf=true`, and npm ships files as they sit on disk. A worktree made
+    before `.gitattributes` (`eol=lf`) existed keeps CRLF in every file `git checkout master -- .` didn't rewrite.
+    test_package caught 28 such files on 10-30. Fix: `git rm --cached -r -q . && git reset --hard -q` in that
+    throwaway worktree.
+  - Live installs: Windows' `cla-gw` is a hand-made shim (`~/.local/bin/cla-gw.cmd` → `X:\projects\claude-gw`), so
+    the package rename doesn't touch it. On the ThinkBook the linked install is still named `claude-gw`. To move it
+    to npm, run `npm uninstall -g --prefix ~/.local claude-gw`, then `npm install -g --prefix ~/.local
+    claude-code-account-switcher`, then `cla-gw activate` (the unit's ExecStart path changes).
 - Competition: about six manual account switchers (the biggest has 67 stars), plus provider routers (cc-switch,
   claude-code-router, and EchoBird with account failover). Lead with what none of them do: it switches by itself
   mid-task, and a terminal chat continues by itself at the reset.
