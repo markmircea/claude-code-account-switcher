@@ -527,6 +527,14 @@ ONE line: what would this have cost on the API for the past day / week / month /
   modified copy instead, re-run the install command from that folder, then `cla-gw stop && cla-gw start`.
 - README repositioned (user, 10-30): an auto account switcher with **auto-continue when the limit expires, terminal
   only**; the VS Code panel gets switching plus the ≤10 min hold.
+- **Reboot, 10-30 (after an apt upgrade).** Upgrading the `tailscale` package restarts tailscaled, which drops every
+  Tailscale SSH session including the one running apt. The upgrade had actually finished. Run long upgrades inside
+  `screen`. After `sudo reboot` (the user typed it; we never use their sudo password) the new kernel 7.0.0-42 was up,
+  tailscaled ran 1.104.4, and doctor was healthy with pool B,C,D. **`claude-gw.service` is a user unit with no
+  linger**, so it starts at the user's first login (desktop or SSH), not at boot. Same as Windows' Startup folder.
+  Its 27 s uptime at 6 min after boot came from our SSH login. About 15 min later the ThinkBook was offline in
+  Tailscale (ping got no reply). Likely cause: suspended at the login screen (GNOME's idle suspend) or lid closed.
+  Unverified. `apport-autoreport.service` failed once at boot: Ubuntu's crash reporter, not ours.
 
 ## CLAIMS
 
