@@ -536,6 +536,30 @@ ONE line: what would this have cost on the API for the past day / week / month /
   Tailscale (ping got no reply). Likely cause: suspended at the login screen (GNOME's idle suspend) or lid closed.
   Unverified. `apport-autoreport.service` failed once at boot: Ubuntu's crash reporter, not ours.
 
+## 10-30 — visibility push (user: "make a marketing plan you can follow through on")
+
+- **Baseline 10-30:** 0 stars, 0 views, 0 referrers, 11 unique cloners in 14 days. Check with
+  `gh api repos/markmircea/claude-code-account-switcher/traffic/views` (and `/traffic/popular/referrers`). GitHub
+  keeps only 14 days of traffic, so check at least every two weeks.
+- **Done, with the user's go-ahead:** 20 topics; release **v0.1.0** (on `main`); `docs/demo.gif` at the top of the
+  README plus `docs/social-card.png`, both rebuilt by `docs/make_visuals.py`. Every event in them is a dated log
+  line. Page 1 is the night of 22 Oct (D→B 21:12, B→C 23:01, all full 00:26). Page 2 is the **proven**
+  auto-continue of 21 Oct (all full 11:24, B opens 14:20, served 14:21:01, nobody typing). The 23 Oct 01:01 resume is
+  NOT used, because nobody proved it wasn't typed. Suggestion issue **jqueryscript/awesome-claude-code#887**
+  (Infrastructure & Proxies). Suggestions there mostly sit unanswered.
+- **Pending:**
+  - **Social preview upload.** Web UI only: Settings → Social preview, drag in `docs/social-card.png`.
+  - **Reddit:** r/ClaudeAI first, r/ClaudeCode a day later. Approved to post via Chrome, with each draft shown to
+    the user first. Read each sub's self-promotion rule in the browser before posting; a curl fetch of those rules
+    was blocked by the classifier.
+  - **Show HN** in the user's own words: HN's guidelines say "Don't post generated text or AI-edited text".
+  - **hesreallyhim/awesome-claude-code** (57k stars): needs either 14 days since the first commit plus later commits
+    (from **11-12**) or 100 stars. The submission must be made by a human through the web issue form; a PR or an
+    agent-made submission risks a ban.
+- Competition: about six manual account switchers (the biggest has 67 stars), plus provider routers (cc-switch,
+  claude-code-router, and EchoBird with account failover). Lead with what none of them do: it switches by itself
+  mid-task, and a terminal chat continues by itself at the reset.
+
 ## CLAIMS
 
 | file | who | since | status |
