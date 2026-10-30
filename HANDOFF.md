@@ -488,8 +488,7 @@ ONE line: what would this have cost on the API for the past day / week / month /
   file's content. New case: 50 back-to-back same-size pin edits; the old code missed 9-20 of them on every
   run, the new one none in 20 runs. **The live gateway (started 10-26) does not have it until restarted.**
   `vault.mjs` caches on `mtimeMs` the same way; harmless in practice (a re-add is minutes apart), not changed.
-- `linux-port` (worktree `../claude-gw-linux`, 3 commits) is **not** merged and not public; the README says
-  Windows only.
+- ~~`linux-port` is not merged~~ **Merged 10-30 (`b4ada9e`) and public.** See the 10-30 entry below.
 - To publish later master changes, without switching this shared tree:
   ```
   git worktree add ../claude-gw-public main
@@ -498,6 +497,26 @@ ONE line: what would this have cost on the API for the past day / week / month /
   git commit -m "..."  &&  git push origin main
   cd ../claude-gw  &&  git worktree remove ../claude-gw-public
   ```
+
+## 10-30 — Linux merged and proven on the ThinkBook; repo renamed
+
+- **Repo renamed** to `github.com/markmircea/claude-code-account-switcher` (GitHub redirects the old
+  `claude-gw` URL). The command, package name and data folder stay `claude-gw` / `cla-gw`.
+- **`linux-port` merged into master** (`b4ada9e`). Conflicts were only README and the extension version (both
+  sides said 0.3.0): the extension is **0.3.1** now. `src/cli.mjs` is committed executable.
+- **Proven on the ThinkBook** (`ssh thinkbook`: Ubuntu 26.04.1, kernel 7.0, Node 22.22.1, npm 9.2.0, Claude Code
+  native 2.1.300, VS Code 1.143.1 with extension 2.1.310), all in `/tmp`, nothing of the user's touched:
+  `npm test` 223/223 from an empty profile; the file vault (0600 in 0700, a widened file refused); the CLI (start,
+  status, health, bash `env`/`clear-env`, statusline); the gateway as a transient `systemd-run --user` unit with
+  `Restart=on-failure` came back after `kill -9` (NRestarts=1); `notify-send` works from inside a user unit and
+  reports "unavailable" over plain SSH; a real `claude -p --model haiku` through the Linux gateway → 200 on A,
+  usage captured; `npm install -g --prefix ~/.local .` works without sudo (`/usr/local` is root-owned there).
+  **Not run there:** `activate`/`deactivate` end to end, since they rewrite that machine's Claude Code settings.
+- Gotchas: `claude -p` in a `ssh host 'bash -s' <<EOF` script reads the rest of the script as its stdin, so give it
+  `</dev/null`. Windows → ThinkBook SSH is Tailscale SSH in **check** mode (a browser approval every 12 h);
+  ThinkBook → Windows is plain OpenSSH with a key. The user was shown how to set `"accept"` in the tailnet policy.
+- The ThinkBook still has the old checkout `~/projects/claude-gw` on `linux-port` @ `43b06f0` (from a bundle);
+  it is stale now. Re-clone from GitHub if the gateway is to run there.
 
 ## CLAIMS
 
