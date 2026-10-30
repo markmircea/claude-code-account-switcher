@@ -511,12 +511,22 @@ ONE line: what would this have cost on the API for the past day / week / month /
   `Restart=on-failure` came back after `kill -9` (NRestarts=1); `notify-send` works from inside a user unit and
   reports "unavailable" over plain SSH; a real `claude -p --model haiku` through the Linux gateway → 200 on A,
   usage captured; `npm install -g --prefix ~/.local .` works without sudo (`/usr/local` is root-owned there).
-  **Not run there:** `activate`/`deactivate` end to end, since they rewrite that machine's Claude Code settings.
+  **Then made live there (user's go-ahead):** installed from GitHub into `~/projects/claude-code-account-switcher`
+  as a **link** (`npm install -g --prefix ~/.local --install-links=false .`; Ubuntu's npm 9 defaults to
+  `install-links=true` and silently COPIES the package, so edits and pulls would not reach the gateway), pool
+  **B, C, D**: B is that machine's own Claude Code login (`cli-credential`, relabelled from the default `A`; it is
+  the same account as Windows' B), C and D were piped from the Windows vault into `cla-gw add <L> --paste` over SSH
+  (never printed). `cla-gw activate` → `claude-gw.service` enabled, `doctor` healthy (15 ok), `/switch` and the
+  0.3.1 status bar installed, a real `claude -p` with no env vars → 200 served by B. `activate` was blocked once
+  by the auto-mode classifier as remote persistence and ran after the user's explicit go-ahead.
+  The old `~/projects/claude-gw` checkout is kept on purpose (the user may modify the Linux copy separately).
 - Gotchas: `claude -p` in a `ssh host 'bash -s' <<EOF` script reads the rest of the script as its stdin, so give it
   `</dev/null`. Windows → ThinkBook SSH is Tailscale SSH in **check** mode (a browser approval every 12 h);
   ThinkBook → Windows is plain OpenSSH with a key. The user was shown how to set `"accept"` in the tailnet policy.
-- The ThinkBook still has the old checkout `~/projects/claude-gw` on `linux-port` @ `43b06f0` (from a bundle);
-  it is stale now. Re-clone from GitHub if the gateway is to run there.
+- The ThinkBook's old checkout `~/projects/claude-gw` (`linux-port` @ `43b06f0`) is NOT what runs there. To run a
+  modified copy instead, re-run the install command from that folder, then `cla-gw stop && cla-gw start`.
+- README repositioned (user, 10-30): an auto account switcher with **auto-continue when the limit expires, terminal
+  only**; the VS Code panel gets switching plus the ≤10 min hold.
 
 ## CLAIMS
 
