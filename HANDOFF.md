@@ -579,11 +579,11 @@ ONE line: what would this have cost on the API for the past day / week / month /
     the package rename doesn't touch it. On the ThinkBook the linked install is still named `claude-gw`. To move it
     to npm, run `npm uninstall -g --prefix ~/.local claude-gw`, then `npm install -g --prefix ~/.local
     claude-code-account-switcher`, then `cla-gw activate` (the unit's ExecStart path changes).
-- **Open bug (found 10-31, not fixed):** `getStatus()` in cli.mjs returns `r.json()` for ANY HTTP reply. If
+- **Fixed in 0.2.1 (10-31, `test_port_conflict.mjs`):** `getStatus()` in cli.mjs returns `r.json()` for ANY HTTP reply. If
   another program answers on the gateway's port with an error page (seen: a node process on 8799 → 401 JSON),
   `cla-gw status` prints "RUNNING (uptime NaNs)" and crashes with `Cannot read properties of undefined (reading
-  'join')`. Fix: `if (!r.ok) return null`, and have `status` say that something else holds the port. The test
-  should run a tiny 401 server on a scratch port.
+  'join')`. Now `getStatus` accepts only a 200 with a `pool` array, and `status`/`start` say that something else holds the
+  port (`start` exits 1 instead of spawning a gateway that cannot bind).
 - README (10-31): npm install shown under the GIF. Step 1 now has the first-run check (`cla-gw` → `gateway: NOT
   RUNNING`), the Linux `~/.local/bin` PATH fix, and why not npx. New "Update or uninstall" section. npm's own page
   keeps 0.2.0's README until the next publish.
