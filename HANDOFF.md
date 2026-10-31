@@ -567,7 +567,11 @@ ONE line: what would this have cost on the API for the past day / week / month /
     1. `git fetch`. The user edits README on GitHub: 10-30, the title commit `3a5f3d4`. Rebase main onto it and copy
        the edit into master.
     2. Run the main procedure above.
-    3. In that main worktree, `node src/test_package.mjs`, then `npm publish` as the user (`npm login` first).
+    3. In that main worktree, run `node src/test_package.mjs`. Then the **user** runs `npm publish` in a real
+       PowerShell window. **Published 0.2.0 on 10-31 as npm user `devblogsioio`.** That account's two-factor is
+       browser approval: npm prints "Authenticate your account at …" and the user approves in the browser. That
+       needs a TTY. From Claude's shell or the `!` prefix, npm fails with `EOTP` whatever you do, and `--otp`
+       codes don't apply. `npm login` alone does work from `!`: it prints a link to approve.
     4. Bump `version` and make a matching GitHub release.
   - **CRLF trap:** this repo has `core.autocrlf=true`, and npm ships files as they sit on disk. A worktree made
     before `.gitattributes` (`eol=lf`) existed keeps CRLF in every file `git checkout master -- .` didn't rewrite.
