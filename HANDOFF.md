@@ -549,9 +549,7 @@ ONE line: what would this have cost on the API for the past day / week / month /
   (Infrastructure & Proxies). Suggestions there mostly sit unanswered.
 - **Pending:**
   - **Social preview upload.** Web UI only: Settings → Social preview, drag in `docs/social-card.png`.
-  - **Reddit:** r/ClaudeAI first, r/ClaudeCode a day later. Approved to post via Chrome, with each draft shown to
-    the user first. Read each sub's self-promotion rule in the browser before posting; a curl fetch of those rules
-    was blocked by the classifier.
+  - ~~Reddit~~: **dropped** (user, 10-31: "i dont care about the reddit posts").
   - **Show HN** in the user's own words: HN's guidelines say "Don't post generated text or AI-edited text".
   - **hesreallyhim/awesome-claude-code** (57k stars): needs either 14 days since the first commit plus later commits
     (from **11-12**) or 100 stars. The submission must be made by a human through the web issue form; a PR or an
@@ -581,6 +579,14 @@ ONE line: what would this have cost on the API for the past day / week / month /
     the package rename doesn't touch it. On the ThinkBook the linked install is still named `claude-gw`. To move it
     to npm, run `npm uninstall -g --prefix ~/.local claude-gw`, then `npm install -g --prefix ~/.local
     claude-code-account-switcher`, then `cla-gw activate` (the unit's ExecStart path changes).
+- **Open bug (found 10-31, not fixed):** `getStatus()` in cli.mjs returns `r.json()` for ANY HTTP reply. If
+  another program answers on the gateway's port with an error page (seen: a node process on 8799 → 401 JSON),
+  `cla-gw status` prints "RUNNING (uptime NaNs)" and crashes with `Cannot read properties of undefined (reading
+  'join')`. Fix: `if (!r.ok) return null`, and have `status` say that something else holds the port. The test
+  should run a tiny 401 server on a scratch port.
+- README (10-31): npm install shown under the GIF. Step 1 now has the first-run check (`cla-gw` → `gateway: NOT
+  RUNNING`), the Linux `~/.local/bin` PATH fix, and why not npx. New "Update or uninstall" section. npm's own page
+  keeps 0.2.0's README until the next publish.
 - Competition: about six manual account switchers (the biggest has 67 stars), plus provider routers (cc-switch,
   claude-code-router, and EchoBird with account failover). Lead with what none of them do: it switches by itself
   mid-task, and a terminal chat continues by itself at the reset.
