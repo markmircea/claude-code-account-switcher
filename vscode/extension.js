@@ -48,6 +48,7 @@ function blockedUntil(s, now) {
   if (s.s7d === 'rejected' && s.r7d * 1000 > now) until = Math.max(until, s.r7d * 1000);
   if (s.blockedUntil > now) until = Math.max(until, s.blockedUntil);
   if (s.consentUntil > now) until = Math.max(until, s.consentUntil);
+  if (s.noAccessUntil > now) until = Math.max(until, s.noAccessUntil);
   return until;
 }
 
@@ -75,6 +76,7 @@ const money = (v) => (v == null ? '?' : v === 0 ? '$0.00' : v >= 1 ? `$${v.toFix
 function poolOpening(pool, st, now) {
   let best = null;
   for (const l of pool) {
+    if (st(l).noAccessUntil > now) continue; // its park end is a re-check, not a reopening
     const u = blockedUntil(st(l), now);
     if (u > now && (!best || u < best.readyAt)) best = { label: l, readyAt: u };
   }
@@ -130,8 +132,9 @@ function render(cfg, state, status, up, now = Date.now()) {
     // The check means "this one is answering right now", so it is withheld when the sticky/pinned
     // account is itself blocked - a check next to a ⛔ reads as a contradiction. Blocked cells stay
     // exactly as they were; standby cells carry no mark.
-    const mark = (l === current && !(s.consentUntil > now) && b <= now) ? '$(check) ' : '';
+    const mark = (l === current && !(s.consentUntil > now) && !(s.noAccessUntil > now) && b <= now) ? '$(check) ' : '';
     if (s.consentUntil > now) return `${mark}${l} ⚠terms`;
+    if (s.noAccessUntil > now) return `${mark}${l} ⚠no access`;
     if (b > now) return `${mark}${l} ⛔${clock(b)}`;
     return `${mark}${l} ${pct(s.u5h, s.r5h, now)}/${pct(s.u7d, s.r7d, now)}`;
   };
@@ -155,7 +158,9 @@ function render(cfg, state, status, up, now = Date.now()) {
   const rows = (current ? [current, ...poolLabels.filter((l) => l !== current)] : poolLabels).map((l) => {
     const s = st(l);
     const until = blockedUntil(s, now);
-    const stuck = s.consentUntil > now ? 'needs terms accepted' : (s.blockedUntil && s.blockedUntil > now && !s.r5h ? 'parked (no window info)' : null);
+    const stuck = s.consentUntil > now ? 'needs terms accepted'
+      : s.noAccessUntil > now ? 'no access (org switched subscription access off, or token/payment lapsed)'
+      : (s.blockedUntil && s.blockedUntil > now && !s.r5h ? 'parked (no window info)' : null);
     const status = stuck || (until > now ? `blocked until ${when(until)}` : l === current ? '✅ serving' : 'standby');
     const seen = s.lastSeen ? `${Math.round((now - s.lastSeen) / 60000)} min ago` : 'never';
     return `| **${l}** | ${email(l) || '—'} | ${status} | ${pct(s.u5h, s.r5h, now)} | ${pct(s.u7d, s.r7d, now)} | ${s.r7d ? when(s.r7d * 1000) : '?'} | ${seen} |`;

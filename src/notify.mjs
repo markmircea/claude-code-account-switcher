@@ -134,6 +134,18 @@ export function notifyConsent(label, org = '') {
   return true;
 }
 
+// Same for an account that cannot serve at all (org switched subscription access off, payment or token
+// lapsed): waiting does not fix it either. Once per park, and it says the chat was moved on.
+const noAccessNoticed = new Map();
+export function notifyNoAccess(label, status, code = '', parkMs = 30 * 60 * 1000) {
+  const now = Date.now();
+  if (now - (noAccessNoticed.get(label) || 0) < parkMs) return false;
+  noAccessNoticed.set(label, now);
+  notify(`claude-gw: ${label} cannot serve (${status}${code ? ` ${code}` : ''})`,
+    `moved to the next account; re-checked in ${Math.round(parkMs / 60000)} min. cla-gw disable ${label} if it stays off`);
+  return true;
+}
+
 export function notifySwitch(from, to, why = '') {
   const key = `${from}->${to}`;
   const now = Date.now();

@@ -13,8 +13,8 @@ import http from 'node:http';
 import { Readable } from 'node:stream';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { loadConfig, saveConfig, pickAccount, pool, availability, setModelGate, classify429, LOG_PATH, PID_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState, writeAccountState, poolOpening, poolQuotaShim, applyQuotaShim, isInferencePath, isConsentWall, markConsentRequired, CONSENT_PARK_MS, newUsage, scanUsage, usageCost, poolReopening, PRICES_AS_OF, ratesInPlay } from './config.mjs';
-import { notifySwitch, notifyPoolOpen, notifyConsent } from './notify.mjs';
+import { loadConfig, saveConfig, pickAccount, pool, availability, setModelGate, classify429, LOG_PATH, PID_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState, writeAccountState, poolOpening, poolQuotaShim, applyQuotaShim, isInferencePath, isConsentWall, markConsentRequired, CONSENT_PARK_MS, accountRefusal, markNoAccess, newUsage, scanUsage, usageCost, poolReopening, PRICES_AS_OF, ratesInPlay } from './config.mjs';
+import { notifySwitch, notifyPoolOpen, notifyConsent, notifyNoAccess } from './notify.mjs';
 import { resolveBearer, describeIdentity } from './creds.mjs';
 
 const HOP_BY_HOP = new Set([
@@ -206,6 +206,7 @@ function observeQuota(acct, hdrs, status, model = null, primary = true) {
     // A served request is direct proof of capacity; any earlier park or model gate was too pessimistic.
     s.blockedUntil = 0;
     s.parkReason = null;
+    for (const k of ['noAccessUntil', 'noAccessStatus', 'noAccessCode', 'noAccessAt']) delete s[k];
     s.lastGoodAt = Date.now();
     if (primary) s.activeAt = Date.now();
     if (model && s.modelGate) {
@@ -602,6 +603,8 @@ async function handle(req, res) {
   let sel = null, up = null, noAccountReason = null, credStale = false;
   let heldMs = 0;
   let consent = null;      // a terms wall we saw: label + the upstream text, which is the fix message
+  let walled = null;       // the last account-level refusal (401/402/403): status + the upstream text
+  let lastQuota = null;    // the last 429/529 we moved off: still the best answer if every mate walls
   let consumed = null;     // body of a response we already read (bodies are single-use)
 
   // Two rounds at most: round 2 only happens if we deliberately held the request because the pool
@@ -610,6 +613,7 @@ async function handle(req, res) {
   for (let round = 0; round < 2; round++) {
     tried.clear();
     up = null;
+    lastQuota = null;
     noAccountReason = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -662,10 +666,32 @@ async function handle(req, res) {
         break;
       }
 
+      // An account that cannot serve at all - dead token, lapsed payment, org switched subscription access
+      // off - is the pool's problem, not the client's: a mate can answer this very request. Live 11-25: D
+      // answered 403 oauth_not_allowed_for_organization to every request while B was open, and each one
+      // reached the client as "Your organization has disabled Claude subscription access". Park it (unless
+      // the refusal names a model - see accountRefusal) and keep the text for the case where all refuse.
+      if (r.status === 401 || r.status === 402 || r.status === 403) {
+        const text = await r.text();
+        const why = accountRefusal(r.status, text);
+        walled = { label: sel.account.label, status: r.status, text, headers: r.headers };
+        if (why.park) {
+          markNoAccess(accountState[sel.account.label] ||= {}, why, Date.now());
+          persistState();
+          notifyNoAccess(sel.account.label, r.status, why.code, why.ms);
+        }
+        logLine({ ts: Date.now(), event: 'no-access', account: sel.account.label, upstreamStatus: r.status,
+          code: why.code, parkedMs: why.park ? why.ms : 0, sessionId, model, body: text.slice(0, 300) });
+        tried.add(sel.account.label);
+        up = null;   // body consumed above - it must never be replayed as a live stream
+        continue;
+      }
+
       // Only quota/overload responses are worth moving off. 4xx/5xx of any other kind are the client's
       // or upstream's problem and get passed through untouched.
       if (r.status !== 429 && r.status !== 529) break;
 
+      lastQuota = { sel, up: r };
       tried.add(sel.account.label);
       const next = pickAccount(cfg, accountState, new Set(tried), model);
       if (!next.account) break;
@@ -677,6 +703,10 @@ async function handle(req, res) {
                 blocked: nextAvail.blocked, sessionId });
       if (next.reason !== 'detour') notifySwitch(sel.account.label, next.account.label, `upstream ${r.status}`);
     }
+
+    // We moved off a 429 and the mate it went to cannot serve at all: the quota refusal is still the honest
+    // answer, because it carries a reopen time the client can wait for (and the long hold can use).
+    if (!up && lastQuota) ({ sel, up } = lastQuota);
 
     // Bounded hold: the pool refused, but somebody reopens inside a few tens of seconds. Surfacing a
     // limit message here would make the client start a wait that we could have skipped entirely.
@@ -718,6 +748,19 @@ async function handle(req, res) {
     res.end(consent.text);
     logLine({ ts: Date.now(), account: consent.label, path: reqPath, method, status: 400, sessionId,
       model, ms: Date.now() - t0, consent: true });
+    return;
+  }
+
+  // Every account we could try refused at the account level: the last refusal goes through as upstream
+  // sent it, because its text ("OAuth authentication is currently not allowed for this organization")
+  // says what to fix. Not a synthetic 503 - that would read as "no accounts enabled".
+  if (!up && walled) {
+    const hdr = { 'content-type': walled.headers.get('content-type') || 'application/json', 'x-gw-no-access': walled.label };
+    for (const k of ['x-should-retry', 'request-id']) if (walled.headers.get(k)) hdr[k] = walled.headers.get(k);
+    res.writeHead(walled.status, hdr);
+    res.end(walled.text);
+    logLine({ ts: Date.now(), account: walled.label, path: reqPath, method, status: walled.status, sessionId,
+      model, ms: Date.now() - t0, noAccess: true });
     return;
   }
 
@@ -796,6 +839,7 @@ async function handle(req, res) {
     r7d: accountState[sel.account.label]?.r7d ?? null,
     claim: accountState[sel.account.label]?.claim || null,
     consentUntil: accountState[sel.account.label]?.consentUntil || null,
+    noAccessUntil: accountState[sel.account.label]?.noAccessUntil || null,
     blockedUntil: accountState[sel.account.label]?.blockedUntil || null,
   };
   if (sel.warning) rec.warning = sel.warning;

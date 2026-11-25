@@ -120,6 +120,12 @@ ok('alarm stays on when the whole pool is walled', ext._render(cfg,
   { B: { ...state.B, consentUntil: NOW + HOUR }, C: state.C, D: { ...state.D, s5h: 'rejected', r5h: (NOW + HOUR) / 1000 } },
   status, true, NOW).alarm === true);
 
+// An account whose org switched subscription access off (403 oauth_not_allowed_for_organization, seen live 11-25
+// on D) is not a quota window: no clock, no stale usage, and the hover says why.
+const noAcc = ext._render(cfg, { ...state, D: { ...state.D, noAccessUntil: NOW + HOUR, noAccessStatus: 403 } }, status, true, NOW);
+ok('a no-access account says so, not a clock or its old usage', /D ⚠no access/.test(noAcc.text), noAcc.text);
+ok('hover explains the no-access account', /no access \(org switched subscription access off/.test(noAcc.tooltip));
+
 // Degenerate pools must not render an empty or misleading bar.
 const oneAcct = { ...cfg, accounts: [{ label: 'D', kind: 'vault' }] };
 ok('single-account pool still names it', /gw: \$\(check\) D/.test(ext._render(oneAcct, { D: state.D }, status, true, NOW).text));
@@ -199,6 +205,20 @@ ok('and it says where the pool actually is', /pool is on D/.test(badgeBad), badg
 ok('a served conversation gets no failure note', !/last reply/.test(askStatusline('goodchat')));
 ok('a conversation the gateway has not served is marked as inferred', /gw→~D/.test(askStatusline('never-seen')));
 ok('a stale status.json says idle rather than an account', /gw: idle/.test(askStatusline('badchat', SNOW - 10 * 60_000)));
+
+// A no-access park end is a re-check, not a reopening: the badge must never promise it as "opens HH:MM".
+const badgeWith = (accounts) => {
+  fs.writeFileSync(path.join(sdir, 'status.json'), JSON.stringify({ ts: Date.now(), pin: null, pool: Object.keys(accounts),
+    disabled: [], requests: 1, errors: 0, accounts, sessions: [] }));
+  return execFileSync(process.execPath, ['src/statusline.mjs'], {
+    input: JSON.stringify({ session_id: 'x' }), env: { ...process.env, CLAUDE_GW_DATA_DIR: path.resolve(sdir) },
+  }).toString().trim();
+};
+const noneCan = badgeWith({ B: { noAccessUntil: SNOW + 1800_000, activeAt: SNOW }, C: { noAccessUntil: SNOW + 1800_000, activeAt: SNOW - 1000 } });
+ok('no account with access: the badge says none can serve, with no opening time', /no account can serve/.test(noneCan) && !/opens/.test(noneCan), noneCan);
+const quotaOpens = badgeWith({ B: { noAccessUntil: SNOW + 600_000, activeAt: SNOW },
+  C: { s5h: 'rejected', r5h: Math.floor(SNOW / 1000) + 7200, activeAt: SNOW - 1000 } });
+ok('no access + quota: the opening named is the quota account, not the no-access one', /all full, C opens/.test(quotaOpens), quotaOpens);
 
 console.log(fail ? `\n${fail} FAILED` : '\nstatus bar shows the whole pool');
 process.exit(fail ? 1 : 0);

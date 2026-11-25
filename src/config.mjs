@@ -175,6 +175,36 @@ export function markConsentRequired(s, now = Date.now(), ms = CONSENT_PARK_MS) {
   return s;
 }
 
+// An account that cannot serve at all, for a reason that is neither quota nor the client's request:
+//   401 - the token is dead (revoked, expired). The gateway swapped it in, so it is never the client's.
+//   402 - payment lapsed (seen on A: "credit balance is too low").
+//   403 - the org switched subscription access off. Seen on B (10-23) and D (11-25):
+//         permission_error `oauth_not_allowed_for_organization`, which Claude Code shows as
+//         "Your organization has disabled Claude subscription access".
+// Another account can answer the same request, and nothing has been streamed yet, so the gateway moves on.
+// The account is parked only when the refusal is about the ACCOUNT: a 403 that names a model is about that
+// model, and parking the whole account for it would knock out the traffic it can still serve.
+export const NO_ACCESS_PARK_MS = 30 * 60_000;
+export const AUTH_PARK_MS = 5 * 60_000;   // a cli-credential token can be refreshed underneath us
+export function accountRefusal(status, text) {
+  if (status !== 401 && status !== 402 && status !== 403) return null;
+  let code = null;
+  try { const e = JSON.parse(String(text || '')).error; code = e?.details?.error_code || e?.type || null; } catch { /* not JSON */ }
+  const park = !(status === 403 && /\bmodel\b/i.test(String(text || '')));
+  return { status, code, park, ms: status === 401 ? AUTH_PARK_MS : NO_ACCESS_PARK_MS };
+}
+export function markNoAccess(s, refusal, now = Date.now()) {
+  s.noAccessUntil = now + refusal.ms;
+  s.noAccessStatus = refusal.status;
+  s.noAccessCode = refusal.code;
+  s.noAccessAt = now;
+  return s;
+}
+// Windows that waiting does not fix: a human has to accept terms, or switch access back on. They block
+// selection like any window, but their park end is only the next re-probe, not a reopening - so they must
+// never be offered to a client as the time the pool reopens.
+export const HARD_WALLS = new Set(['terms', 'no-access']);
+
 export function availability(s, now = Date.now()) {
   if (!s) return { blocked: [], readyAt: 0 };
   const blocked = [];
@@ -185,6 +215,7 @@ export function availability(s, now = Date.now()) {
   // account cannot serve at all until a human clicks. It gets its own window name so the pool routes
   // around it and the status line can say what to do instead of showing a phantom quota window.
   if (s.consentUntil && s.consentUntil > now) blocked.push({ win: 'terms', readyAt: s.consentUntil });
+  if (s.noAccessUntil && s.noAccessUntil > now) blocked.push({ win: 'no-access', readyAt: s.noAccessUntil });
   // A headerless 429 gives no window and no epoch; it parks briefly under the legacy field.
   if (s.blockedUntil && s.blockedUntil > now && !blocked.some((b) => b.win === 'blip')) {
     if (s.parkReason === 'unspecified-429') blocked.push({ win: 'blip', readyAt: s.blockedUntil });
@@ -353,6 +384,7 @@ export function poolOpening(cfg, state = {}, now = Date.now()) {
   let best = null;
   for (const a of enabled) {
     const av = availability(state[a.label], now);
+    if (av.blocked.some((b) => HARD_WALLS.has(b.win))) continue; // its park end is a re-probe, not an opening
     const readyAt = Math.max(av.readyAt, now); // unblocked => ready now
     if (!best || readyAt < best.readyAt) best = { label: a.label, readyAt, blocked: av.blocked };
   }
@@ -366,6 +398,7 @@ export function poolReopening(cfg, state = {}, now = Date.now()) {
   let best = null;
   for (const a of pool(cfg)) {
     const av = availability(state[a.label], now);
+    if (av.blocked.some((b) => HARD_WALLS.has(b.win))) continue;
     if (av.blocked.length && av.readyAt > now && (!best || av.readyAt < best.readyAt)) {
       best = { label: a.label, readyAt: av.readyAt };
     }

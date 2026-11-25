@@ -69,5 +69,24 @@ ok('pinning into a limited account warns, with the reopen time', /WARNING/.test(
 ok('and it says how to undo it', /switch off/.test(wall), wall);
 cli(['off']);
 
+// 6. An account that answered "no access" (org switched subscription access off - seen live 11-25 on D) is not "open":
+//    `next` must not pin it, even with more headroom, and pinning it by name warns that waiting will not fix it.
+fs.writeFileSync(path.join(DIR, 'accounts_state.json'), JSON.stringify({
+  B: { u5h: 0.0, s5h: 'allowed', u7d: 0.1, s7d: 'allowed', lastStatus: 403, lastSeen: Date.now(),
+       noAccessUntil: Date.now() + 30 * 60_000, noAccessStatus: 403, noAccessCode: 'oauth_not_allowed_for_organization' },
+  C: { u5h: 0.9, s5h: 'allowed', u7d: 0.9, s7d: 'allowed', activeAt: Date.now(), lastStatus: 200, lastSeen: Date.now() },
+}));
+const noAccList = cli([]);
+ok('the listing shows the no-access account as blocked', /B\s.*BLOCKED: no-access/.test(noAccList), noAccList);
+const noAccNext = cli(['next']);
+ok('next does not pin an account that has no access', pinned() !== 'B', `${pinned()} / ${noAccNext}`);
+ok('next says nothing else is open instead', /every other account is limited/.test(noAccNext), noAccNext);
+cli(['off']);
+const noAccPin = cli(['b']);
+ok('pinning a no-access account warns that it cannot serve, with the upstream code',
+  /WARNING/.test(noAccPin) && /cannot serve/.test(noAccPin) && /oauth_not_allowed_for_organization/.test(noAccPin), noAccPin);
+ok('and it says how to undo the pin', /switch off/.test(noAccPin), noAccPin);
+cli(['off']);
+
 console.log(fail ? `\n${fail} FAILED` : '\nswitch reaches every account, and says what a choice costs');
 process.exit(fail ? 1 : 0);

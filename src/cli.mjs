@@ -34,6 +34,8 @@ function stateLine(s) {
     ? `  PARKED(${s.parkReason || '?'} until ${new Date(s.blockedUntil).toLocaleString()})` : '';
   const terms = s.consentUntil && s.consentUntil > Date.now()
     ? `  NEEDS TERMS at claude.ai (org ${s.orgId ? String(s.orgId).slice(0, 8) + ' - ' : ''}parked until ${new Date(s.consentUntil).toLocaleTimeString()})` : '';
+  const noAccess = s.noAccessUntil && s.noAccessUntil > Date.now()
+    ? `  NO ACCESS (upstream ${s.noAccessStatus || '?'}${s.noAccessCode ? ` ${s.noAccessCode}` : ''}; skipped until ${new Date(s.noAccessUntil).toLocaleTimeString()})` : '';
   const bare = s.bare429 ? `  headerless-429s=${s.bare429}` : '';
   const blind = (s.u5h == null && s.u7d == null) ? '  [quota state not seen from real traffic yet]' : '';
   // Usage is only learned from responses, so a window that has reset since this account last served
@@ -42,7 +44,7 @@ function stateLine(s) {
     ? `reset ${new Date(reset * 1000).toLocaleTimeString()}, not used since`
     : `${pct(u)}/${st || 'n/a'}`);
   return `5h ${win(s.u5h, s.s5h, s.r5h)}  7d ${win(s.u7d, s.s7d, s.r7d)}  claim=${s.claim || '?'}  ` +
-         `7d resets ${when(s.r7d)}  reqs=${s.requests || 0}${parked}${terms}${bare}${blind}`;
+         `7d resets ${when(s.r7d)}  reqs=${s.requests || 0}${parked}${terms}${noAccess}${bare}${blind}`;
 }
 
 function orgWarning(cfg) {
@@ -579,7 +581,13 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       cfg.active = target.label; saveConfig(cfg);
       console.log(`pinned to ${target.label} - applies on the next request of every chat (hot reload, no restart).`);
       console.log(`  evidence for ${target.label}: ${target.last}`);
-      if (target.blocked.length) {
+      if (target.blocked.some((b) => b.win === 'no-access')) {
+        const s = st[target.label] || {};
+        console.log(`WARNING: ${target.label} cannot serve right now: upstream refused it with ${s.noAccessStatus || '?'}` +
+          `${s.noAccessCode ? ` (${s.noAccessCode})` : ''} - its org has switched subscription access off, or its token or ` +
+          'payment lapsed. Waiting does not fix that. Each request still tries it first and then moves to an open account; ' +
+          `it is re-checked after ${new Date(target.readyAt).toLocaleTimeString()}. \`cla-gw switch off\` undoes the pin.`);
+      } else if (target.blocked.length) {
         console.log(`WARNING: ${target.label} is limited now (${target.blocked.map((b) => b.win).join('+')}) ` +
           `and does not reopen until ${new Date(target.readyAt).toLocaleString()}. A pin is honoured, so chats ` +
           'will be refused with that time instead of moved to an account that is open. `cla-gw switch off` undoes it.');

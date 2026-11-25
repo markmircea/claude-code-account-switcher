@@ -65,6 +65,7 @@ async function main() {
     }
     if (!r && s.blockedUntil > now) r = s.blockedUntil;
     if (s.consentUntil > now) r = Math.max(r, s.consentUntil); // terms wall: cannot serve either
+    if (s.noAccessUntil > now) return Infinity; // no access: blocked, and waiting does not reopen it
     return r;
   };
   const poolLabels = st.pool || [];
@@ -72,7 +73,9 @@ async function main() {
     const blocked = poolLabels.map(readyAtOf);
     if (blocked.every((r) => r > now)) {
       const i = blocked.indexOf(Math.min(...blocked));
-      opens = ` | all full, ${poolLabels[i]} opens ${new Date(blocked[i]).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+      opens = Number.isFinite(blocked[i])
+        ? ` | all full, ${poolLabels[i]} opens ${new Date(blocked[i]).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+        : ' | no account can serve';
     }
   }
   // A failed response stamps the conversation too, so the badge can read "B" when B only ever answered

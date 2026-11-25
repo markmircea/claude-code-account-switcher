@@ -325,6 +325,52 @@ async function main() {
     r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
     ok(r.status === 400 && r.text.includes('bad model'), 'an ordinary 400 still reaches the client untouched',
       `${r.status} ${String(r.text).slice(0, 44)}`);
+
+    // 9. no access: an account whose org switched subscription access off (403 oauth_not_allowed_for_organization,
+    //    seen live 11-25 on D) cannot serve at all. Routed around and parked, not handed to every chat. No
+    //    `stream: true` in this section: a streamed 429 can start the long hold.
+    const REAL_403 = '{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}},"request_id":"req_011ChPqigvijdBSNFLwA8Z6E"}';
+    writeFixture({});
+    await sleep(900);
+    script = [{ status: 403, body: REAL_403 }, { status: 200, headers: { 'anthropic-ratelimit-unified-status': 'allowed' } }];
+    r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
+    ok(r.status === 200, 'a no-access account is routed around: the mate answers the same request', `HTTP ${r.status}`);
+    let log9 = readLog();
+    const ev9 = log9.find((l) => l.event === 'no-access');
+    ok(ev9 && ev9.account === 'B' && ev9.upstreamStatus === 403 && ev9.code === 'oauth_not_allowed_for_organization',
+      'the refusal is logged against the account, with the upstream code', JSON.stringify(ev9));
+    ok(ev9 && String(ev9.body).includes('OAuth authentication is currently not allowed'), 'the log keeps the upstream text');
+    ok(log9.some((l) => l.status === 200 && l.account === 'C'), 'C served it');
+    const st9 = JSON.parse(fs.readFileSync(path.join(UPSTREAM_DIR, 'accounts_state.json'), 'utf8'));
+    ok(st9.B?.noAccessUntil > Date.now(), 'the no-access account is parked', String(st9.B?.noAccessUntil));
+    // the next request goes straight to the mate: no second refusal is paid for
+    script = [{ status: 200, headers: { 'anthropic-ratelimit-unified-status': 'allowed' } }];
+    r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
+    log9 = readLog();
+    const last9 = log9.filter((l) => l.status).pop();
+    ok(r.status === 200 && log9.filter((l) => l.event === 'no-access').length === 1 && last9?.account === 'C',
+      'while parked it is skipped, not retried first', `HTTP ${r.status}, last account ${last9?.account}`);
+
+    // every account refuses: the client gets the upstream refusal verbatim, not a 503 "no accounts enabled"
+    writeFixture({});
+    await sleep(900);
+    script = [{ status: 403, body: REAL_403 }, { status: 403, body: REAL_403 }];
+    r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
+    ok(r.status === 403 && r.text.includes('oauth_not_allowed_for_organization') && !!r.headers.get('x-gw-no-access'),
+      'when every account refuses, the real refusal reaches the client untouched', `${r.status} ${String(r.text).slice(0, 60)}`);
+
+    // quota on one account, no access on the other: the 429 (with its reopen time) is the honest answer
+    writeFixture({});
+    await sleep(900);
+    script = [
+      { status: 429, headers: { 'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-5h-status': 'rejected',
+        'anthropic-ratelimit-unified-5h-reset': String(nowSec() + 3600), 'retry-after': '3600' },
+        body: JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Rate limit exceeded' } }) },
+      { status: 403, body: REAL_403 },
+    ];
+    r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
+    ok(r.status === 429 && r.text.includes('rate_limit_error'),
+      'quota refusal + no-access mate: the client gets the 429, not the 403', `${r.status} ${String(r.text).slice(0, 60)}`);
   } finally {
     if (gw) try { gw.kill(); } catch {}
     fake.close();

@@ -296,7 +296,7 @@ node -e 'const M=require("module"),o=M._load;M._load=(r,...a)=>r==="vscode"?{}:o
   2. **A 403 does not park an account.** Only 429/consent shapes set `blockedUntil`, so B stays eligible and
      every future model-gate detour for that model lands on the same wall and pays the same failure. Either
      park an account that answers 403 on `org_level*`/entitlement text, or `cla-gw disable B` by hand until
-     that org's Claude Code access is switched back on.
+     that org's Claude Code access is switched back on. **FIXED 11-25** (both gaps: see the 11-25 section).
 - **10-23 09:05 — new command: `cla-gw switch` — manual account choice in one hand** (`src/cli.mjs`; no
   gateway restart needed, config.json is re-read per request). Files touched: `src/cli.mjs` only.
   `cla-gw switch` lists the pool with what a human actually needs to decide: which account is **serving**
@@ -591,10 +591,39 @@ ONE line: what would this have cost on the API for the past day / week / month /
   claude-code-router, and EchoBird with account failover). Lead with what none of them do: it switches by itself
   mid-task, and a terminal chat continues by itself at the reset.
 
+## 11-25 — an account that cannot serve at all is routed around (403/402/401), and `switch next` skips it
+
+**What happened (gateway log, 16:42–16:54).** C hit its 5 h window; the replay went to **D**, which answers every
+request with **403 `permission_error` / `oauth_not_allowed_for_organization`** ("OAuth authentication is currently
+not allowed for this organization"; Claude Code shows it as "Your organization has disabled Claude subscription
+access"). The attempt loop only moved off 429/529, so each 403 went to the client while B was open. Nothing parked D,
+so `/switch next` (16:52) pinned D as "open"; the user had to run `cla-gw use B`. Same wall as B on 10-23 above.
+
+**Fix** (branch `worktree-failover-account-walls`, from master; not deployed — see below):
+- `config.mjs`: `accountRefusal(status, text)` — 401 (dead token, park 5 min), 402 (payment lapsed, 30 min), 403
+  (org access off, 30 min) are account refusals; a 403 whose text names a `model` moves the request but parks nothing.
+  `markNoAccess` writes `noAccessUntil/Status/Code/At`; `availability()` reports window **`no-access`**.
+  `HARD_WALLS = {terms, no-access}`: `poolOpening`/`poolReopening` skip them, so a re-check time is never handed to a
+  client as "the pool reopens at".
+- `gw.mjs`: on 401/402/403 the body is read, the account parked, `event: no-access` logged **with the first 300
+  chars of the body** (closes gap 1 of 10-23), and the same request goes to the next account. If every account
+  refuses, the last refusal goes to the client verbatim (`x-gw-no-access: <label>`), not a 503. If an earlier
+  account refused with 429, that 429 is returned instead (it carries the reopen time / long hold). A 200 clears it.
+- `notify.mjs` `notifyNoAccess` (once per park); `audit_routing.mjs` counts `no-access` as blocked.
+- Surfaces (Pi wrote these from a spec): `cla-gw ls` `NO ACCESS (...)`, `switch <label>` warns "cannot serve",
+  statusline `| no account can serve`, VS Code bar `⚠no access` + hover line.
+- Tests: routing_rules 5b (11), switch_cli 6 (5), quota_surface 9 (8, real 403 body), statusbar (4). Against
+  master's old code the new checks fail (e2e: `HTTP 403`; switch: `next ... pinned to B` onto the dead account).
+  `npm test` green; `cla-gw audit routing` no violations.
+
+**To deploy:** merge into master, then announce and `cla-gw stop && cla-gw start` (rule 3). The VS Code bar change
+needs `cla-gw install-extension` + Reload Window. Until then, `cla-gw disable D` keeps D out of failover by hand.
+
 ## CLAIMS
 
 | file | who | since | status |
 |---|---|---|---|
+| `src/config.mjs`, `src/gw.mjs`, `src/notify.mjs`, `src/audit_routing.mjs`, `src/cli.mjs`, `src/statusline.mjs`, `vscode/extension.js`, 4 test files, `HANDOFF.md` | Claude (session 59a9fd03, worktree `failover-account-walls`) | 11-25 17:20 | released — committed on the branch; NOT merged, gateway NOT restarted |
 | `README.md`, `LICENSE`, `package.json`, `.gitignore`, `COSTING-PLAN.md`, `HANDOFF.md`, `src/config.mjs` (`loadConfig` cache key), `src/test_config_safety.mjs`, `src/test_switch_cli.mjs` (comment) | Claude (public-release session) | 10-29 21:40 | released — committed; gateway NOT restarted |
 | `src/gw.mjs`, `src/config.mjs`, `src/probe_hold.mjs`, `src/test_quota_surface.mjs` | pi session (this board's author) | 18:05 | released — committed |
 | `src/config.mjs` (price table, scanUsage, poolReopening), `src/cli.mjs` (`cost`), `vscode/extension.js`, `src/gw.mjs` delivery paths | pi session | ~14:05 | released — committed |
