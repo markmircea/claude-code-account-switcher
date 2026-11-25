@@ -616,8 +616,10 @@ so `/switch next` (16:52) pinned D as "open"; the user had to run `cla-gw use B`
   master's old code the new checks fail (e2e: `HTTP 403`; switch: `next ... pinned to B` onto the dead account).
   `npm test` green; `cla-gw audit routing` no violations.
 
-**DEPLOYING 11-25 17:2x (user asked):** master fast-forwarded to `cf14e85`; `npm test` green on master; holds n=0;
-restarting the gateway now (`cla-gw stop && cla-gw start`). For reference: merge into master, announce here, restart (rule 3). The VS Code bar change
+**DEPLOYED 11-25 17:21 (user asked):** master fast-forwarded to `cf14e85`; `npm test` green on master; holds n=0;
+gateway restarted (pid 35964 -> 16244, runs `X:\projects\claude-gw\src\gw.mjs`), `cla-gw doctor` healthy, both live
+chats served 200 by B after it. Status-bar extension 0.3.1 installed (`--force`); VS Code needs Reload Window. D still
+shows "available" until its first 403 through the new gateway parks it (that request fails over silently). For reference: merge into master, announce here, restart (rule 3). The VS Code bar change
 needs `cla-gw install-extension` + Reload Window. Until then, `cla-gw disable D` keeps D out of failover by hand.
 
 ## CLAIMS
