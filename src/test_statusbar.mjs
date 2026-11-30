@@ -124,7 +124,21 @@ ok('alarm stays on when the whole pool is walled', ext._render(cfg,
 // on D) is not a quota window: no clock, no stale usage, and the hover says why.
 const noAcc = ext._render(cfg, { ...state, D: { ...state.D, noAccessUntil: NOW + HOUR, noAccessStatus: 403 } }, status, true, NOW);
 ok('a no-access account says so, not a clock or its old usage', /D ⚠no access/.test(noAcc.text), noAcc.text);
-ok('hover explains the no-access account', /no access \(org switched subscription access off/.test(noAcc.tooltip));
+ok('hover explains the no-access account', /no access: refused 403/.test(noAcc.tooltip), noAcc.tooltip);
+ok('hover says how to fix it, and that signing in again does not', /Settings → Billing/.test(noAcc.tooltip) && /signing in again does not help/.test(noAcc.tooltip));
+
+// 11-30: B (pinned) was past due, so every request went to C - yet the bar led with B and marked nothing as serving.
+// A pinned account that cannot serve is not "current": the account actually answering gets the check.
+const pinDead = ext._render({ ...cfg, active: 'B' },
+  { B: { ...state.B, s5h: 'allowed', noAccessUntil: NOW + HOUR, noAccessStatus: 403, activeAt: NOW - 9 * HOUR },
+    C: { ...state.C, consentUntil: 0, activeAt: NOW - 1000 }, D: { ...state.D, activeAt: NOW - 5 * HOUR } }, status, true, NOW);
+ok('a dead pin: the account actually answering gets the check', /\$\(check\) C/.test(pinDead.text) && !/\$\(check\) B/.test(pinDead.text), pinDead.text);
+ok('and the hover marks it serving', /\*\*C\*\* \|[^\n]*✅ serving/.test(pinDead.tooltip), pinDead.tooltip.split('\n').slice(4, 7).join(' / '));
+// D refused, then its 30-min park lapsed: still not a "standby" - nothing has served on it since.
+const lapsed = ext._render(cfg, { ...state, D: { ...state.D, noAccessUntil: NOW - 60_000, noAccessStatus: 403 } }, status, true, NOW);
+ok('a refusal whose park lapsed still reads as no access, not standby', /D ⚠no access/.test(lapsed.text), lapsed.text);
+ok('every account unable to serve raises the alarm even with no opening time', ext._render(cfg,
+  { B: { noAccessStatus: 403 }, C: { noAccessStatus: 403 }, D: { noAccessStatus: 402 } }, status, true, NOW).alarm === true);
 
 // Degenerate pools must not render an empty or misleading bar.
 const oneAcct = { ...cfg, accounts: [{ label: 'D', kind: 'vault' }] };

@@ -200,6 +200,12 @@ export function markNoAccess(s, refusal, now = Date.now()) {
   s.noAccessAt = now;
   return s;
 }
+// The account's last answer was such a refusal and nothing has served since (a 200 deletes these fields). Routing
+// re-checks it once its park ends; the displays and `switch next` must not call it open in between - D read as a
+// "standby" for days on 11-30 while it had refused every request since 11-25.
+export function standingNoAccess(s) {
+  return !!(s && s.noAccessStatus);
+}
 // Windows that waiting does not fix: a human has to accept terms, or switch access back on. They block
 // selection like any window, but their park end is only the next re-probe, not a reopening - so they must
 // never be offered to a client as the time the pool reopens.
@@ -305,22 +311,32 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
   };
 
   const pinnedLabel = cfg.active || null;
+  let pinWhy = `pinned account "${pinnedLabel}" is disabled or unknown`;
   if (pinnedLabel) {
     const pinned = enabled.find((a) => a.label === pinnedLabel);
     if (pinned) {
       const av = availOf(pinned);
-      if (av.blocked.length) {
-        return { account: pinned, reason: 'pinned-blocked', blocked: av.blocked,
-                 warning: `pinned "${pinned.label}" is limited by ${av.blocked.map((b) => b.win).join('+')}; ` +
-                          `usable again ${new Date(av.readyAt).toLocaleString()}` };
+      const wall = av.blocked.find((b) => HARD_WALLS.has(b.win));
+      if (wall) {
+        // A pin is honoured through a quota window (the refusal carries a reopen time worth waiting for), but an
+        // account that cannot serve at all only answers every request with the same refusal before the gateway
+        // moves it on. Live 11-28..30: B, past due, refused 1,391 pinned requests that way. Route by the pool
+        // rules while it is parked; the first request after the park ends re-checks it.
+        pinWhy = `pinned "${pinned.label}" cannot serve (${wall.win}); re-checked after ${new Date(av.readyAt).toLocaleTimeString()}`;
+      } else {
+        if (av.blocked.length) {
+          return { account: pinned, reason: 'pinned-blocked', blocked: av.blocked,
+                   warning: `pinned "${pinned.label}" is limited by ${av.blocked.map((b) => b.win).join('+')}; ` +
+                            `usable again ${new Date(av.readyAt).toLocaleString()}` };
+        }
+        const gate = model ? modelGateOf(state[pinned.label], model, now) : 0;
+        if (gate) {
+          // The user asked for this account by name, so honour it - but say what is about to happen.
+          return { account: pinned, reason: 'pinned-model-gated',
+                   warning: `"${pinned.label}" is gated for ${model} until ${new Date(gate).toLocaleString()}` };
+        }
+        return { account: pinned, reason: 'pinned' };
       }
-      const gate = model ? modelGateOf(state[pinned.label], model, now) : 0;
-      if (gate) {
-        // The user asked for this account by name, so honour it - but say what is about to happen.
-        return { account: pinned, reason: 'pinned-model-gated',
-                 warning: `"${pinned.label}" is gated for ${model} until ${new Date(gate).toLocaleString()}` };
-      }
-      return { account: pinned, reason: 'pinned' };
     }
     // The pin names a disabled or unknown account. This used to return `enabled[0]` — a label chosen by
     // config ORDER, which ignored every parked window, ignored stickiness (throwing away that account's
@@ -330,13 +346,15 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
 
   const free = enabled.filter((a) => !availOf(a).blocked.length);
   if (free.length === 0) {
-    // Everything is restricted: hand back whoever reactivates SOONEST (your rule), and say when.
-    const soonest = enabled.slice().sort((x, y) => availOf(x).readyAt - availOf(y).readyAt)[0];
+    // Everything is restricted: hand back whoever reactivates SOONEST (your rule), and say when. A hard wall's
+    // park end is only a re-check, so a quota window that really reopens goes first.
+    const reopensAt = (a) => { const av = availOf(a); return av.blocked.some((b) => HARD_WALLS.has(b.win)) ? Infinity : av.readyAt; };
+    const soonest = enabled.slice().sort((x, y) => reopensAt(x) - reopensAt(y))[0];
     const av = availOf(soonest);
     const why = `all accounts restricted; ${soonest.label} reactivates soonest ` +
       `(${av.blocked.map((b) => b.win).join('+')} clears ${new Date(av.readyAt).toLocaleString()})`;
     return { account: soonest, reason: 'all-restricted-soonest-reactivation', blocked: av.blocked,
-             warning: pinnedLabel ? `pinned account "${pinnedLabel}" is disabled or unknown; ` + why : why };
+             warning: pinnedLabel ? `${pinWhy}; ` + why : why };
   }
 
   // Sticky: stay on the account in use until a full 5h or weekly window blocks it. Usage alone never
@@ -349,7 +367,7 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
   if (current && free.includes(current) && !gated(current)) {
     if (pinnedLabel) {
       return { account: current, reason: 'pin-unavailable',
-               warning: `pinned account "${pinnedLabel}" is disabled or unknown; staying on "${current.label}" (sticky)` };
+               warning: `${pinWhy}; staying on "${current.label}" (sticky)` };
     }
     return { account: current, reason: 'sticky' };
   }
@@ -367,8 +385,7 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
     pressure(x) - pressure(y) || ((state[x.label]?.requests || 0) - (state[y.label]?.requests || 0)));
   const out = { account: ranked[0], reason: pinnedLabel ? 'pin-unavailable' : reason };
   if (pinnedLabel) {
-    out.warning = `pinned account "${pinnedLabel}" is disabled or unknown; the pool rule chose `
-      + `"${ranked[0].label}" (${out.reason})`;
+    out.warning = `${pinWhy}; the pool rule chose "${ranked[0].label}" (${out.reason})`;
   }
   if (!candidates.length && model) {
     out.warning = `every account is gated for ${model} right now; trying ${ranked[0].label} anyway`;

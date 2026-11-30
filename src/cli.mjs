@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import process from 'node:process';
-import { ensureConfig, loadConfig, saveConfig, pool, availability, poolReopening, HOME, PID_PATH, CONFIG_PATH, LOG_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState } from './config.mjs';
+import { ensureConfig, loadConfig, saveConfig, pool, availability, poolReopening, standingNoAccess, HOME, PID_PATH, CONFIG_PATH, LOG_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState } from './config.mjs';
 import { resolveBearer, describeIdentity } from './creds.mjs';
 import { addAccount } from './add.mjs';
 import { vaultLs, vaultRm } from './vault.mjs';
@@ -34,8 +34,9 @@ function stateLine(s) {
     ? `  PARKED(${s.parkReason || '?'} until ${new Date(s.blockedUntil).toLocaleString()})` : '';
   const terms = s.consentUntil && s.consentUntil > Date.now()
     ? `  NEEDS TERMS at claude.ai (org ${s.orgId ? String(s.orgId).slice(0, 8) + ' - ' : ''}parked until ${new Date(s.consentUntil).toLocaleTimeString()})` : '';
-  const noAccess = s.noAccessUntil && s.noAccessUntil > Date.now()
-    ? `  NO ACCESS (upstream ${s.noAccessStatus || '?'}${s.noAccessCode ? ` ${s.noAccessCode}` : ''}; skipped until ${new Date(s.noAccessUntil).toLocaleTimeString()})` : '';
+  const noAccess = standingNoAccess(s)
+    ? `  NO ACCESS (upstream ${s.noAccessStatus || '?'}${s.noAccessCode ? ` ${s.noAccessCode}` : ''}; ${s.noAccessUntil > Date.now()
+      ? `skipped until ${new Date(s.noAccessUntil).toLocaleTimeString()}` : 're-checked when next used'})` : '';
   const bare = s.bare429 ? `  headerless-429s=${s.bare429}` : '';
   const blind = (s.u5h == null && s.u7d == null) ? '  [quota state not seen from real traffic yet]' : '';
   // Usage is only learned from responses, so a window that has reset since this account last served
@@ -519,6 +520,7 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
         const av = availability(s, now);
         return { label: a.label, enabled: a.enabled !== false, pinned: cfg.active === a.label,
                  serving: !!s.activeAt && s.activeAt === maxActive, blocked: av.blocked, readyAt: av.readyAt,
+                 noAccess: standingNoAccess(s),
                  windows: `5h ${win(s.s5h, s.r5h, s.u5h, now)}   7d ${win(s.s7d, s.r7d, s.u7d, now)}`,
                  last: s.lastStatus ? `last response ${s.lastStatus} at ${new Date(s.lastSeen).toLocaleTimeString()}` : 'never served through the gateway' };
       });
@@ -529,7 +531,7 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
         if (json) {
           console.log(JSON.stringify({ serving: serving?.label ?? null, pin: cfg.active ?? null,
             accounts: rows.map((r) => ({ label: r.label, enabled: r.enabled, serving: r.serving,
-              pinned: r.pinned, blocked: r.blocked.map((b) => ({ win: b.win, readyAt: b.readyAt })),
+              pinned: r.pinned, blocked: r.blocked.map((b) => ({ win: b.win, readyAt: b.readyAt })), noAccess: r.noAccess,
               u5h: st[r.label]?.u5h ?? null, u7d: st[r.label]?.u7d ?? null,
               lastStatus: st[r.label]?.lastStatus ?? null })) }));
           return;
@@ -540,7 +542,9 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
             `${r.enabled ? '' : 'DISABLED  '}${r.windows}` +
             (r.blocked.length
               ? `   BLOCKED: ${r.blocked.map((b) => b.win).join('+')} until ${new Date(r.readyAt).toLocaleString()}`
-              : '   not blocked') +
+              : r.noAccess
+                ? `   NO ACCESS: refused ${st[r.label].noAccessStatus} at ${new Date(st[r.label].noAccessAt || st[r.label].lastSeen).toLocaleString()}, not served since`
+                : '   not blocked') +
             `   [${r.last}]`);
         }
         console.log('\n  cla-gw switch <label|number>   pin one (applies on the next request, no restart)');
@@ -562,7 +566,7 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       }
       if (arg === 'next') {
         // Prefer an account that is genuinely open, and among those the one with the most headroom left.
-        const open = rows.filter((r) => r.enabled && !r.blocked.length && r.label !== serving?.label)
+        const open = rows.filter((r) => r.enabled && !r.blocked.length && !r.noAccess && r.label !== serving?.label)
           .sort((x, y) => Math.max(st[x.label]?.u5h ?? 0, st[x.label]?.u7d ?? 0)
                           - Math.max(st[y.label]?.u5h ?? 0, st[y.label]?.u7d ?? 0));
         if (!open.length) {
@@ -581,12 +585,13 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       cfg.active = target.label; saveConfig(cfg);
       console.log(`pinned to ${target.label} - applies on the next request of every chat (hot reload, no restart).`);
       console.log(`  evidence for ${target.label}: ${target.last}`);
-      if (target.blocked.some((b) => b.win === 'no-access')) {
+      if (target.noAccess) {
         const s = st[target.label] || {};
+        const recheck = s.noAccessUntil > now ? `after ${new Date(s.noAccessUntil).toLocaleTimeString()}` : 'on the next request';
         console.log(`WARNING: ${target.label} cannot serve right now: upstream refused it with ${s.noAccessStatus || '?'}` +
-          `${s.noAccessCode ? ` (${s.noAccessCode})` : ''} - its org has switched subscription access off, or its token or ` +
-          'payment lapsed. Waiting does not fix that. Each request still tries it first and then moves to an open account; ' +
-          `it is re-checked after ${new Date(target.readyAt).toLocaleTimeString()}. \`cla-gw switch off\` undoes the pin.`);
+          `${s.noAccessCode ? ` (${s.noAccessCode})` : ''} - usually a subscription that lapsed or a payment that is past due ` +
+          '(claude.ai -> Settings -> Billing for that address; signing in again does not fix it). Until it serves, requests ' +
+          `go to an open account; it is re-checked ${recheck}. \`cla-gw switch off\` undoes the pin.`);
       } else if (target.blocked.length) {
         console.log(`WARNING: ${target.label} is limited now (${target.blocked.map((b) => b.win).join('+')}) ` +
           `and does not reopen until ${new Date(target.readyAt).toLocaleString()}. A pin is honoured, so chats ` +

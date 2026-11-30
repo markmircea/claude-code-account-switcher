@@ -65,7 +65,7 @@ async function main() {
     }
     if (!r && s.blockedUntil > now) r = s.blockedUntil;
     if (s.consentUntil > now) r = Math.max(r, s.consentUntil); // terms wall: cannot serve either
-    if (s.noAccessUntil > now) return Infinity; // no access: blocked, and waiting does not reopen it
+    if (s.noAccessUntil > now || s.noAccessStatus) return Infinity; // no access: waiting does not reopen it
     return r;
   };
   const poolLabels = st.pool || [];

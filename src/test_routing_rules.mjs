@@ -85,6 +85,21 @@ const sel = (state, model = null, exclude = new Set(), c = cfg) => { const r = p
   const open = poolOpening(c2, st2, NOW);
   ok('NO ACCESS: never offered as the time the pool reopens', open?.label === 'B', JSON.stringify(open));
   ok('NO ACCESS: the 429 countdown is not shortened to a no-access park end', poolQuotaShim(c2, st2, 'B', NOW) === null);
+
+  // 11-28..30: B was pinned and past due; the honoured pin sent every request to B first, 1,391 refusals in all.
+  const pinCfg = mk(['B', 'C', 'D'], 'B');
+  const pinSt = { B: { ...free(9 * H), noAccessUntil: NOW + 30 * 60_000, noAccessStatus: 403 }, C: free(1 * H), D: free(5 * H) };
+  const pr = sel(pinSt, null, new Set(), pinCfg);
+  ok('NO ACCESS PIN: a pinned account that cannot serve is routed around while parked', pr.label === 'C' && pr.reason === 'pin-unavailable', `${pr.label}/${pr.reason}`);
+  ok('NO ACCESS PIN: the warning says why', /pinned "B" cannot serve \(no-access\)/.test(pr.warning || ''), pr.warning);
+  const prBack = sel({ ...pinSt, B: { ...pinSt.B, noAccessUntil: NOW - 1000 } }, null, new Set(), pinCfg);
+  ok('NO ACCESS PIN: once the park ends the pin is tried again (that request re-checks it)', prBack.label === 'B' && prBack.reason === 'pinned', `${prBack.label}/${prBack.reason}`);
+  const quotaPin = sel({ ...pinSt, B: { ...free(9 * H), s5h: 'rejected', r5h: future(H) } }, null, new Set(), pinCfg);
+  ok('QUOTA PIN: a pin through a quota window is still honoured (its refusal carries a reopen time)', quotaPin.label === 'B' && quotaPin.reason === 'pinned-blocked', `${quotaPin.label}/${quotaPin.reason}`);
+  // Everything restricted: the account whose window really reopens goes first, not the one parked for a re-check.
+  const allSt = { B: { ...free(9 * H), noAccessUntil: NOW + 10 * 60_000, noAccessStatus: 403 }, C: { ...free(1 * H), s5h: 'rejected', r5h: future(H) }, D: { ...free(5 * H), s7d: 'rejected', r7d: future(9 * H) } };
+  const ar = sel(allSt, null, new Set(), mk(['B', 'C', 'D']));
+  ok('NO ACCESS: when everything is restricted, a real reopening beats a re-check', ar.label === 'C' && ar.reason === 'all-restricted-soonest-reactivation', `${ar.label}/${ar.reason}`);
 }
 // 6. A model gate is a one-request detour; the account stays in use.
 {

@@ -622,10 +622,37 @@ chats served 200 by B after it. Status-bar extension 0.3.1 installed (`--force`)
 shows "available" until its first 403 through the new gateway parks it (that request fails over silently). For reference: merge into master, announce here, restart (rule 3). The VS Code bar change
 needs `cla-gw install-extension` + Reload Window. Until then, `cla-gw disable D` keeps D out of failover by hand.
 
+## 11-30 — B was past due, not "org disabled"; a dead pin no longer costs every request a refusal
+
+**What happened.** From 11-28 09:14 to 11-30 22:38 **B** (aibrainlink) answered every request with the same 403
+`oauth_not_allowed_for_organization`, and so did the user's own Claude Code login (same org) when called directly.
+`GET /api/oauth/profile` with the CLI login settled it: `has_claude_pro: true`, `organization_type: claude_pro`, but
+**`subscription_status: "past_due"`** - the renewal payment had failed; claude.ai still showed Pro. The user paid; the
+profile went to `active` and B served its first 200 at 22:38:59 - the gateway cleared B's park by itself. D's code is
+the same 403 because its plan expired. So that 403 means "this org's subscription does not allow Claude Code right
+now": payment past due, plan lapsed, or org policy. Re-login does not fix it (it is the org, not the token). Use the
+profile call to tell which: it needs the CLI login (vault setup-tokens are inference-only).
+
+**What the 11-25 deploy got wrong, fixed here** (B was pinned all along):
+- `pickAccount`: a pin was honoured even while the pinned account was parked behind a hard wall, so every request
+  went to B first, ate the 403 and failed over to C: **1,391 refusals**. A pinned account blocked by `terms`/
+  `no-access` now falls through to the pool rules (warning `pinned "B" cannot serve (no-access); re-checked after
+  ...`); the first request after the park ends re-checks it. A pin through a quota window is still honoured. When
+  everything is restricted, a real quota reopening is preferred over a hard wall's re-check time.
+- `standingNoAccess(s)` (config.mjs): the last answer was a refusal and nothing has served since (`noAccessStatus` is
+  deleted on a 200). The VS Code bar, `cla-gw ls`/`switch` and the statusline treat that as no access even after the
+  30-min park lapses (D read as "standby" for days); routing still re-checks it on schedule.
+- VS Code bar: the ✓ / "✅ serving" goes to the account actually answering, not to a pinned account that cannot serve
+  (it showed `B ⚠no access · C ?/? · D ?/?` with nothing serving while C answered everything). Hover names the fix:
+  claude.ai → Settings → Billing, re-login does not help. The alarm fires when every account is a hard wall.
+- Tests: routing_rules (+5), switch_cli 7 (+2), statusbar (+6), quota_surface (+1, the dead pin is not called).
+  Against the deployed 11-25 code the new checks fail with the exact symptoms; `npm test` green.
+
 ## CLAIMS
 
 | file | who | since | status |
 |---|---|---|---|
+| `src/config.mjs` (pickAccount pin, standingNoAccess), `src/cli.mjs`, `src/statusline.mjs`, `vscode/extension.js`, 4 test files, `HANDOFF.md` | Claude (session 59a9fd03, worktree `failover-account-walls`) | 11-30 22:50 | released — committed on the branch |
 | `src/config.mjs`, `src/gw.mjs`, `src/notify.mjs`, `src/audit_routing.mjs`, `src/cli.mjs`, `src/statusline.mjs`, `vscode/extension.js`, 4 test files, `HANDOFF.md` | Claude (session 59a9fd03, worktree `failover-account-walls`) | 11-25 17:20 | released — committed on the branch; NOT merged, gateway NOT restarted |
 | `README.md`, `LICENSE`, `package.json`, `.gitignore`, `COSTING-PLAN.md`, `HANDOFF.md`, `src/config.mjs` (`loadConfig` cache key), `src/test_config_safety.mjs`, `src/test_switch_cli.mjs` (comment) | Claude (public-release session) | 10-29 21:40 | released — committed; gateway NOT restarted |
 | `src/gw.mjs`, `src/config.mjs`, `src/probe_hold.mjs`, `src/test_quota_surface.mjs` | pi session (this board's author) | 18:05 | released — committed |

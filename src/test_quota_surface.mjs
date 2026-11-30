@@ -66,7 +66,7 @@ function fakeUpstream() {
 }
 
 function writeFixture(state, opts = {}) {
-  const { holdMaxMs = 4000, holdStreamMaxMs, holdStream } = opts;
+  const { holdMaxMs = 4000, holdStreamMaxMs, holdStream, active = null } = opts;
   fs.rmSync(TEST_DATA, { recursive: true, force: true });
   fs.mkdirSync(UPSTREAM_DIR, { recursive: true });
   fs.writeFileSync(path.join(UPSTREAM_DIR, 'config.json'), JSON.stringify({
@@ -74,7 +74,7 @@ function writeFixture(state, opts = {}) {
     secret: SECRET, secretHeader: 'x-gw-secret', swapInferenceOnly: true, holdMaxMs,
     ...(holdStreamMaxMs !== undefined ? { holdStreamMaxMs } : {}),
     ...(holdStream !== undefined ? { holdStream } : {}),
-    active: null,
+    active,
     // cli-credential is the one kind resolvable without copying the vault; the fake upstream never
     // checks what it is given.
     accounts: [{ label: 'B', kind: 'cli-credential' }, { label: 'C', kind: 'cli-credential' }],
@@ -371,6 +371,18 @@ async function main() {
     r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
     ok(r.status === 429 && r.text.includes('rate_limit_error'),
       'quota refusal + no-access mate: the client gets the 429, not the 403', `${r.status} ${String(r.text).slice(0, 60)}`);
+
+    // pinned to an account that is parked for no access (11-28..30: B past due, pinned, 1,391 refusals): the
+    // request goes straight to the mate - the dead pin is not asked first on every request
+    writeFixture({ B: { noAccessUntil: Date.now() + 30 * 60_000, noAccessStatus: 403 } }, { active: 'B' });
+    await sleep(900);
+    seen.length = 0;
+    script = [{ status: 200, headers: { 'anthropic-ratelimit-unified-status': 'allowed' } }];
+    r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
+    const log10 = readLog();
+    ok(r.status === 200 && seen.length === 1 && !log10.some((l) => l.event === 'no-access') && log10.filter((l) => l.status).pop()?.account === 'C',
+      'a pinned account parked for no access is not asked first: one upstream call, served by the mate',
+      `HTTP ${r.status}, upstream calls ${seen.length}, account ${log10.filter((l) => l.status).pop()?.account}`);
   } finally {
     if (gw) try { gw.kill(); } catch {}
     fake.close();
