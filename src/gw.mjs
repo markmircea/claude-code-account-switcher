@@ -13,9 +13,10 @@ import http from 'node:http';
 import { Readable } from 'node:stream';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { loadConfig, saveConfig, pickAccount, pool, availability, setModelGate, classify429, LOG_PATH, PID_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState, writeAccountState, poolOpening, poolQuotaShim, applyQuotaShim, isInferencePath, isConsentWall, markConsentRequired, CONSENT_PARK_MS, accountRefusal, markNoAccess, newUsage, scanUsage, usageCost, poolReopening, PRICES_AS_OF, ratesInPlay } from './config.mjs';
+import { loadConfig, saveConfig, pickAccount, pool, availability, quotaParkedUntil, reprobeDue, setModelGate, classify429, LOG_PATH, PID_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState, writeAccountState, poolOpening, poolQuotaShim, applyQuotaShim, isInferencePath, isConsentWall, markConsentRequired, CONSENT_PARK_MS, accountRefusal, markNoAccess, newUsage, scanUsage, usageCost, poolReopening, PRICES_AS_OF, ratesInPlay } from './config.mjs';
 import { notifySwitch, notifyPoolOpen, notifyConsent, notifyNoAccess } from './notify.mjs';
 import { resolveBearer, describeIdentity } from './creds.mjs';
+import { probeInference } from './preflight.mjs';
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -206,6 +207,8 @@ function observeQuota(acct, hdrs, status, model = null, primary = true) {
     // A served request is direct proof of capacity; any earlier park or model gate was too pessimistic.
     s.blockedUntil = 0;
     s.parkReason = null;
+    // Same for a window still marked rejected: this response did not refresh it (no headers), yet it served.
+    for (const k of ['s5h', 's7d', 'unifiedStatus']) if (s[k] === 'rejected') s[k] = 'allowed';
     for (const k of ['noAccessUntil', 'noAccessStatus', 'noAccessCode', 'noAccessAt']) delete s[k];
     s.lastGoodAt = Date.now();
     if (primary) s.activeAt = Date.now();
@@ -230,6 +233,9 @@ function observeQuota(acct, hdrs, status, model = null, primary = true) {
     s.soft429 = (s.soft429 || 0) + 1;
     // Deliberately does NOT set blockedUntil - the account is fine, this model is not. Parking the
     // account here used to knock out the working Haiku traffic each time Opus was tried.
+    // These headers are fresh and none of them says rejected, so an earlier QUOTA park is stale (a
+    // re-probe of a parked account can land here); left in place it kept blocking under the claim name.
+    if (s.parkReason === 'quota') s.blockedUntil = 0;
     s.parkReason = null;
   } else if (status === 429) {
     s.bare429 = (s.bare429 || 0) + 1;
@@ -245,6 +251,44 @@ function observeQuota(acct, hdrs, status, model = null, primary = true) {
     if (row) { row.identity = { ...(row.identity || {}), org: s.org, workspace: s.workspace }; saveConfig(cfg2); }
   }
   persistState();
+}
+
+// Ask quota-parked accounts again (config.mjs reprobeDue says why and when). `labels` forces a probe of exactly
+// those accounts, parked or not: that is `cla-gw check` through POST /__gw/reprobe. A probe is one 1-token
+// completion, never routed traffic, and it never makes the account sticky (primary=false): it only decides
+// whether the account is back in the pool. A window that is still full answers 429 and re-parks to its epoch.
+let reprobeChain = Promise.resolve();
+function reprobe(cfg, labels = null) {
+  const run = reprobeChain.then(() => reprobeNow(cfg, labels));
+  reprobeChain = run.catch(() => {});
+  return run;
+}
+
+async function reprobeNow(cfg, labels) {
+  reloadStateIfChanged();
+  const targets = labels
+    ? cfg.accounts.filter((a) => labels.includes(a.label))
+    : pool(cfg).filter((a) => reprobeDue(accountState[a.label], cfg.reprobeMs));
+  const out = [];
+  for (const acct of targets) {
+    const before = quotaParkedUntil(accountState[acct.label]);
+    const cred = resolveBearer(acct);
+    const r = cred.err ? { ok: false, verdict: 'no-credential', status: 0, detail: cred.err }
+      : await probeInference(cred.token, cfg.upstream);
+    const s = accountState[acct.label] || (accountState[acct.label] = {});
+    s.reprobeAt = Date.now();
+    if (r.headers && (r.status === 200 || r.status === 429)) observeQuota(acct, r.headers, r.status, r.model, false);
+    else persistState();
+    const after = quotaParkedUntil(accountState[acct.label]);
+    const row = { label: acct.label, ok: r.ok, verdict: r.verdict, status: r.status, detail: r.detail,
+      parkedBefore: before || null, parkedUntil: after || null, reopened: !!before && !after };
+    // `label`, not `account`: readers of this log take an `account` field to mean routed traffic.
+    logLine({ ts: Date.now(), event: 'reprobe', label: acct.label, forced: !!labels, status: r.status,
+      verdict: r.verdict, parkedBefore: row.parkedBefore, parkedUntil: row.parkedUntil, reopened: row.reopened });
+    out.push(row);
+  }
+  if (out.length) writeStatus(cfg, true);
+  return out;
 }
 
 // F22: every request carries x-claude-code-session-id, so we can report which account served
@@ -571,6 +615,19 @@ async function handle(req, res) {
       sessions: Array.from(sessions.entries()).slice(-25),
       stats: { ...stats, recent: stats.recent.slice(-20) },
     }));
+  }
+
+  // `cla-gw check` comes here while the gateway runs, so what the probe learns lands in the state the gateway
+  // routes by (a park cleared now, not at the old reset) instead of only being printed. Body: {labels?: [...]}.
+  if (req.method === 'POST' && req.url === '/__gw/reprobe') {
+    let labels = null;
+    try {
+      const j = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+      if (Array.isArray(j.labels) && j.labels.length) labels = j.labels.map(String);
+    } catch { return errRes(res, 400, 'invalid_request_error', 'body must be JSON {labels?: [...]}', 'bad-reprobe-body'); }
+    const results = await reprobe(cfg, labels || cfg.accounts.map((a) => a.label));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ results }));
   }
 
   // ---- inference / API passthrough ----
@@ -929,6 +986,20 @@ export async function start() {
   console.log(`  disabled: ${cfg.accounts.filter((a) => a.enabled === false).map((a) => a.label).join(', ') || '(none)'}`);
   console.log(`  pin: ${cfg.active || '(none - first enabled)'}`);
   console.log(`  log: ${LOG_PATH}`);
+
+  // Re-ask quota-parked accounts (see reprobe). The tick only looks for due accounts; reprobeMs is read on each
+  // tick, so it hot-reloads like the rest of the config, and 0 turns it off.
+  let reprobing = false;
+  setInterval(() => {
+    if (reprobing) return;
+    let c;
+    try { c = loadConfig(); } catch { return; }
+    if (!c.reprobeMs) return;
+    reprobing = true;
+    reprobe(c)
+      .catch((e) => logLine({ ts: Date.now(), err: `reprobe:${String(e?.message).slice(0, 200)}` }))
+      .finally(() => { reprobing = false; });
+  }, Math.max(250, Math.min(cfg.reprobeMs || 60_000, 60_000))).unref();
 
   const shutdown = () => { try { fs.unlinkSync(PID_PATH); } catch {} server.close(() => process.exit(0)); };
   process.on('SIGINT', shutdown);

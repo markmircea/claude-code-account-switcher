@@ -252,13 +252,29 @@ async function main() {
       const want = argv.slice(1).filter((a) => !a.startsWith('--'));
       const targets = want.length ? cfg.accounts.filter((a) => want.includes(a.label)) : cfg.accounts;
       if (!targets.length) { console.log(`no such account(s): ${want.join(', ')}\npool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; return; }
-      console.log(`probing ${targets.map((a) => a.label).join(', ')} against ${cfg.upstream} (one 1-token request each)`);
-      const results = await Promise.all(targets.map(async (a) => ({ label: a.label, r: await preflightAccount(a, cfg.upstream) })));
+      // Through the running gateway when there is one, so the answer is APPLIED: an account whose window was
+      // reset early on claude.ai is back in the pool now instead of at the reset it was parked to.
+      let results = null;
+      try {
+        const r = await fetch(`http://${cfg.host}:${cfg.port}/__gw/reprobe`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${cfg.secret}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ labels: targets.map((a) => a.label) }),
+          signal: AbortSignal.timeout(90_000),
+        });
+        const j = r.ok ? await r.json() : null;
+        if (Array.isArray(j?.results)) results = j.results.map((x) => ({ label: x.label, r: x }));
+      } catch { /* not running, or an older gateway without the endpoint: probe directly below */ }
+      console.log(`probing ${targets.map((a) => a.label).join(', ')} against ${cfg.upstream} (one 1-token request each)` +
+        (results ? ', through the running gateway, which applies what it learns' : ''));
+      if (!results) results = await Promise.all(targets.map(async (a) => ({ label: a.label, r: await preflightAccount(a, cfg.upstream) })));
       let bad = 0;
       for (const { label, r } of results) {
         const acc = cfg.accounts.find((a) => a.label === label);
         if (!r.ok) bad++;
         console.log(`  ${r.ok ? 'ok  ' : 'FIX '} ${label}${acc?.enabled === false ? ' (DISABLED in pool)' : ''}: ${r.verdict}${r.detail ? ` - ${r.detail}` : ''}`);
+        if (r.reopened) console.log(`       -> its window is open again: back in the pool now (it was parked until ${new Date(r.parkedBefore).toLocaleString()})`);
+        else if (r.parkedUntil) console.log(`       -> still full: parked until ${new Date(r.parkedUntil).toLocaleString()}`);
         if (r.verdict === 'terms-wall') {
           const who = acc?.identity?.email || `the account with org ${(readAccountState()[label]?.org || acc?.identity?.org || '?').slice(0, 8)}…`;
           console.log(`       -> sign in to claude.ai as ${who} and accept the terms, then: cla-gw enable ${label}`);

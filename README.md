@@ -186,7 +186,7 @@ Your account tokens and settings stay behind in `%LOCALAPPDATA%\claude-gw` (Wind
 |---|---|
 | `start` / `stop` / `status` | Run or stop the gateway; `status` shows the pool, the pin and request counts |
 | `health` | Per-account usage from real traffic: utilisation, resets, park reason, model limits |
-| `check [labels]` | One 1-token request per account. Exit code 1 if any account cannot answer |
+| `check [labels]` | One 1-token request per account. With the gateway running, the answer is applied: an account whose limit was reset on claude.ai is back in the pool at once. Exit code 1 if any account cannot answer |
 | `ls` | List accounts and their credential type |
 | `add <label> [--paste\|--auto]` | Add an account via `claude setup-token` in a separate config folder. A test request runs first: a rejected token is not added; an account that cannot answer yet (e.g. new terms to accept) is added switched off |
 | `email <label> <addr>` | Note which email an account belongs to (shown in `ls`, `health` and the status bar) |
@@ -254,7 +254,8 @@ before the model sees anything, and the model cannot trigger it on its own.
    Switching costs a full re-send of the conversation, because the prompt cache belongs to one account.
 2. **A full window moves everything.** A quota `429` parks the account until its *last* blocked window clears
    (a 5-hour window that refills tonight doesn't help if the weekly one is full until Friday). The request goes to
-   the least-used open account, which becomes the new current one.
+   the least-used open account, which becomes the new current one. A parked account is asked again with one
+   1-token request every 15 minutes, so a limit reset early on claude.ai is noticed instead of waited out.
 3. **One model limited? Take a detour.** If Anthropic refuses one model on an account whose windows look fine,
    only that model is routed elsewhere, for 15 minutes at first, longer if it keeps happening. The account stays.
 4. **A passing error parks for a minute**, never for days.
@@ -265,8 +266,14 @@ before the model sees anything, and the model cannot trigger it on its own.
 <summary><b>The details</b></summary>
 
 - The usage data comes from the `anthropic-ratelimit-unified-{5h,7d}-*` headers that come back on every response,
-  success or error, and is stored per account in `accounts_state.json`. Nothing is polled, which matters because a
-  `setup-token` is not allowed to read the usage endpoint at all.
+  success or error, and is stored per account in `accounts_state.json`. The usage endpoint is never polled, which
+  matters because a `setup-token` is not allowed to read it at all.
+- The one exception is an account parked on a full window: it gets no traffic, so nothing would show that its
+  window moved (a weekly limit reset from the claude.ai portal, say). After 15 minutes without hearing from it, the
+  gateway sends it one 1-token request and applies the answer like any other: `200` puts it back in the pool
+  (without making it the current account), a `429` re-parks it to the reset it names. A still-full account answers
+  `429`, which costs nothing. Set `"reprobeMs"` in `config.json` to change the interval (milliseconds, `0` = off);
+  `cla-gw check <label>` does the same on demand.
 - Three kinds of `429` are told apart: a full window (park until the last blocked window resets), a model-level
   refusal with nothing rejected in the headers (gate that model on that account: 15 min, then 1 h, then 4 h; any
   success clears it), and a bare error with no quota headers (park for 60 s, or `retry-after` up to 15 min).
@@ -441,6 +448,14 @@ Anthropic wants that account to accept updated terms. Sign in to claude.ai as th
 </details>
 
 <details>
+<summary><b>I reset an account's usage on claude.ai and it still shows as full</b></summary>
+
+The gateway learns about a reset from that account's next answer, and it asks a parked account again every 15
+minutes. To skip the wait, run `cla-gw check D` (the account's label): it should say `back in the pool now`.
+
+</details>
+
+<details>
 <summary><b>/usage shows the wrong account</b></summary>
 
 Expected: `/usage` always reports your own login. The status bar, status line and `cla-gw health` show the account
@@ -454,8 +469,9 @@ that actually served you.
 npm test     # from a source checkout
 ```
 
-runs eleven offline suites (268 checks) that never touch a running gateway or your accounts: account selection and
-the three kinds of `429`, the routing rules, sticky routing end to end against a fake Anthropic server, the reset-time
+runs twelve offline suites (335 checks) that never touch a running gateway or your accounts: account selection and
+the three kinds of `429`, the routing rules, sticky routing end to end against a fake Anthropic server, re-probing a
+parked account (a limit reset early on claude.ai is picked up by the timer and by `cla-gw check`), the reset-time
 rewrite and both holds, token capture from real responses and pricing, what the status bar renders, safe config
 writes, `/switch`, a port held by another program, the VS Code extension build, and the npm package itself (packed, installed into a scratch folder
 whose path has a space in it, and run from there).

@@ -96,6 +96,8 @@ function parse(raw) {
   // Park only waits short enough to actually deliver; longer ones must fail fast with an honest
   // countdown so the client can arm.
   if (cfg.holdStreamMaxMs === undefined) cfg.holdStreamMaxMs = 600_000;
+  // How often an account parked on a full window is asked again (see reprobeDue); 0 turns it off.
+  if (cfg.reprobeMs === undefined) cfg.reprobeMs = REPROBE_DEFAULT_MS;
   for (const a of cfg.accounts) {
     if (!a.label || !a.kind) throw new Error('each account needs {label, kind}');
     if (a.enabled === undefined) a.enabled = true;
@@ -228,6 +230,29 @@ export function availability(s, now = Date.now()) {
     else if (!blocked.length) blocked.push({ win: s.claim || 'unknown', readyAt: s.blockedUntil });
   }
   return { blocked, readyAt: blocked.reduce((m, b) => Math.max(m, b.readyAt), 0) };
+}
+
+// A full-window 429 parks the account to that window's reset epoch, and no traffic goes to it before then, so
+// nothing could show that the window moved. It can: on 12-23 a weekly window was reset early from the claude.ai
+// portal and the gateway kept the account parked until the old reset days later. Only a response carries the
+// new numbers, so an account parked on quota is asked again (one 1-token completion) every `reprobeMs`.
+export const REPROBE_DEFAULT_MS = 15 * 60_000;
+
+// When the account's QUOTA park ends, or 0 if it is not parked on quota. Terms and no-access walls have their
+// own re-check, and a blip clears within minutes, so neither counts.
+export function quotaParkedUntil(s, now = Date.now()) {
+  const { blocked } = availability(s, now);
+  if (blocked.some((b) => HARD_WALLS.has(b.win))) return 0;
+  return blocked.filter((b) => b.win !== 'blip').reduce((m, b) => Math.max(m, b.readyAt), 0);
+}
+
+export function reprobeDue(s, everyMs, now = Date.now()) {
+  if (!everyMs || !s) return false;
+  const until = quotaParkedUntil(s, now);
+  // A park that ends before the next check reopens by itself; asking first would only spend a token early.
+  if (!until || until - now <= everyMs) return false;
+  // "Heard from" covers real traffic (lastSeen) and earlier probes, including ones that got no answer.
+  return now - Math.max(s.lastSeen || 0, s.reprobeAt || 0) >= everyMs;
 }
 
 // A 429 verdict must come from THIS response's headers. Reading the merged per-account state instead
