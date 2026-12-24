@@ -83,6 +83,7 @@ try {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(CONFIG_PATH, JSON.stringify({
     host: '127.0.0.1', port: GW_PORT, upstream: `http://127.0.0.1:${UP_PORT}`, secret: SECRET, active: null,
+    reprobeMs: 0, // no background probes: every upstream call here is one the test made (test_reprobe covers them)
     accounts: [
       { label: 'A', kind: 'vault', vaultRef: 'A', enabled: true },
       { label: 'B', kind: 'vault', vaultRef: 'B', enabled: true },
