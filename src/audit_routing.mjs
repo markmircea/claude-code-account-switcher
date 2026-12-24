@@ -31,6 +31,7 @@ const snap = (r) => ({
   s7d: r.s7d || null, r7d: typeof r.r7d === 'number' ? r.r7d : null,
   blockedUntil: typeof r.blockedUntil === 'number' ? r.blockedUntil : null,
   consentUntil: typeof r.consentUntil === 'number' ? r.consentUntil : null,
+  noAccessUntil: typeof r.noAccessUntil === 'number' ? r.noAccessUntil : null,
 });
 
 function blockedFor(s, at) {
@@ -38,6 +39,7 @@ function blockedFor(s, at) {
   if (s.s5h === 'rejected' && s.r5h && s.r5h * 1000 > at) b.push({ win: '5h', until: s.r5h * 1000 });
   if (s.s7d === 'rejected' && s.r7d && s.r7d * 1000 > at) b.push({ win: '7d', until: s.r7d * 1000 });
   if (s.consentUntil && s.consentUntil > at) b.push({ win: 'terms', until: s.consentUntil });
+  if (s.noAccessUntil && s.noAccessUntil > at) b.push({ win: 'no-access', until: s.noAccessUntil });
   if (s.blockedUntil && s.blockedUntil > at) b.push({ win: 'park', until: s.blockedUntil });
   return b;
 }

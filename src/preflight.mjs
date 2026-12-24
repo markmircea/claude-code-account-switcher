@@ -48,7 +48,8 @@ export async function probeInference(token, upstream = 'https://api.anthropic.co
         detail: String(e?.cause?.code || e?.message || e) };
     }
     const text = await r.text().catch(() => '');
-    if (r.ok) return { ok: true, verdict: 'serves-inference', status: r.status, detail: model };
+    // headers: the gateway's re-probe reads the account's windows from them (config.mjs reprobeDue).
+    if (r.ok) return { ok: true, verdict: 'serves-inference', status: r.status, detail: model, model, headers: r.headers };
     // The wall that needs a human clicking in a browser. Waiting, retrying and rotating never help.
     if (isConsentWall(text)) {
       return { ok: false, verdict: 'terms-wall', status: r.status,
@@ -60,7 +61,8 @@ export async function probeInference(token, upstream = 'https://api.anthropic.co
     }
     // Out of usage right now: the credential is good, the window is not. Fine to enrol.
     if (r.status === 429 || r.status === 529) {
-      return { ok: true, verdict: 'limited-now', status: r.status, detail: 'credential works; currently rate-limited' };
+      return { ok: true, verdict: 'limited-now', status: r.status, detail: 'credential works; currently rate-limited',
+        model, headers: r.headers };
     }
     if (looksLikeModelComplaint(text)) {
       inconclusive = { ok: true, verdict: 'model-unavailable', status: r.status, detail: `${model} rejected` };

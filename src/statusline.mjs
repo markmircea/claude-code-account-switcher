@@ -46,8 +46,16 @@ async function main() {
   const sticky = Object.entries(st.accounts || {})
     .filter(([label, a]) => a?.activeAt && (st.pool || []).includes(label))
     .sort((x, y) => y[1].activeAt - x[1].activeAt)[0]?.[0];
-  const serving = hit ? hit[1].account : (st.pin || sticky || st.pool?.[0] || 'none');
+  // Sticky BEFORE pin, and that order is the fix. `pin` is what the user asked for, not what is serving:
+  // when the pin is parked, disabled or simply refused, pickAccount routes by the pool rules and logs
+  // `selectReason: pin-unavailable`, yet the badge still named the pin. Live 12-01: chat showing `gw->B`
+  // (inferred) while the gateway's own log said `staying on "C" (sticky)`.
+  const serving = hit ? hit[1].account : (sticky || st.pin || st.pool?.[0] || 'none');
   const mark = hit ? '' : '~';  // '~' = inferred, not observed for this session
+  // Say so out loud when the badge and the pin disagree, otherwise "it shows B, it is using C" reads as a
+  // broken badge rather than as a pin the pool is currently not honouring.
+  const pinNote = (!hit && st.pin && st.pin !== serving)
+    ? ((st.disabled || []).includes(st.pin) ? ` pin:${st.pin} off` : ` pin:${st.pin} not serving`) : '';
   const pool = (st.pool || []).join(',');
   const disabled = st.disabled?.length ? ` | off:${st.disabled.join(',')}` : '';
   // Usage of the serving account, from the same rate-limit headers `cla-gw health` reads.
@@ -66,6 +74,7 @@ async function main() {
     }
     if (!r && s.blockedUntil > now) r = s.blockedUntil;
     if (s.consentUntil > now) r = Math.max(r, s.consentUntil); // terms wall: cannot serve either
+    if (s.noAccessUntil > now || s.noAccessStatus) return Infinity; // no access: waiting does not reopen it
     return r;
   };
   const poolLabels = st.pool || [];
@@ -73,7 +82,9 @@ async function main() {
     const blocked = poolLabels.map(readyAtOf);
     if (blocked.every((r) => r > now)) {
       const i = blocked.indexOf(Math.min(...blocked));
-      opens = ` | all full, ${poolLabels[i]} opens ${new Date(blocked[i]).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+      opens = Number.isFinite(blocked[i])
+        ? ` | all full, ${poolLabels[i]} opens ${new Date(blocked[i]).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+        : ' | no account can serve';
     }
   }
   // A failed response stamps the conversation too, so the badge can read "B" when B only ever answered
@@ -85,7 +96,7 @@ async function main() {
     ? ` | last reply ${last.status} from ${serving}` +
       (sticky && sticky !== serving ? `; pool is on ${sticky}` : '')
     : '';
-  console.log(`gw→${mark}${serving}${usage} [${pool}]${disabled}${opens}${fail}`);
+  console.log(`gw→${mark}${serving}${usage} [${pool}]${disabled}${pinNote}${opens}${fail}`);
 }
 
 main().catch(() => console.log('gw: ?'));

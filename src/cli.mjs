@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import process from 'node:process';
-import { ensureConfig, loadConfig, saveConfig, pool, availability, poolReopening, HOME, PID_PATH, CONFIG_PATH, LOG_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState } from './config.mjs';
+import { ensureConfig, loadConfig, saveConfig, pool, availability, poolReopening, standingNoAccess, HOME, PID_PATH, CONFIG_PATH, LOG_PATH, STATUS_PATH, ACCOUNT_STATE_PATH, readAccountState } from './config.mjs';
 import { resolveBearer, describeIdentity } from './creds.mjs';
 import { addAccount } from './add.mjs';
 import { vaultLs, vaultRm } from './vault.mjs';
@@ -34,6 +34,9 @@ function stateLine(s) {
     ? `  PARKED(${s.parkReason || '?'} until ${new Date(s.blockedUntil).toLocaleString()})` : '';
   const terms = s.consentUntil && s.consentUntil > Date.now()
     ? `  NEEDS TERMS at claude.ai (org ${s.orgId ? String(s.orgId).slice(0, 8) + ' - ' : ''}parked until ${new Date(s.consentUntil).toLocaleTimeString()})` : '';
+  const noAccess = standingNoAccess(s)
+    ? `  NO ACCESS (upstream ${s.noAccessStatus || '?'}${s.noAccessCode ? ` ${s.noAccessCode}` : ''}; ${s.noAccessUntil > Date.now()
+      ? `skipped until ${new Date(s.noAccessUntil).toLocaleTimeString()}` : 're-checked when next used'})` : '';
   const bare = s.bare429 ? `  headerless-429s=${s.bare429}` : '';
   const blind = (s.u5h == null && s.u7d == null) ? '  [quota state not seen from real traffic yet]' : '';
   // Usage is only learned from responses, so a window that has reset since this account last served
@@ -42,7 +45,7 @@ function stateLine(s) {
     ? `reset ${new Date(reset * 1000).toLocaleTimeString()}, not used since`
     : `${pct(u)}/${st || 'n/a'}`);
   return `5h ${win(s.u5h, s.s5h, s.r5h)}  7d ${win(s.u7d, s.s7d, s.r7d)}  claim=${s.claim || '?'}  ` +
-         `7d resets ${when(s.r7d)}  reqs=${s.requests || 0}${parked}${terms}${bare}${blind}`;
+         `7d resets ${when(s.r7d)}  reqs=${s.requests || 0}${parked}${terms}${noAccess}${bare}${blind}`;
 }
 
 function orgWarning(cfg) {
@@ -253,13 +256,29 @@ async function main() {
       const want = argv.slice(1).filter((a) => !a.startsWith('--'));
       const targets = want.length ? cfg.accounts.filter((a) => want.includes(a.label)) : cfg.accounts;
       if (!targets.length) { console.log(`no such account(s): ${want.join(', ')}\npool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; return; }
-      console.log(`probing ${targets.map((a) => a.label).join(', ')} against ${cfg.upstream} (one 1-token request each)`);
-      const results = await Promise.all(targets.map(async (a) => ({ label: a.label, r: await preflightAccount(a, cfg.upstream) })));
+      // Through the running gateway when there is one, so the answer is APPLIED: an account whose window was
+      // reset early on claude.ai is back in the pool now instead of at the reset it was parked to.
+      let results = null;
+      try {
+        const r = await fetch(`http://${cfg.host}:${cfg.port}/__gw/reprobe`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${cfg.secret}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ labels: targets.map((a) => a.label) }),
+          signal: AbortSignal.timeout(90_000),
+        });
+        const j = r.ok ? await r.json() : null;
+        if (Array.isArray(j?.results)) results = j.results.map((x) => ({ label: x.label, r: x }));
+      } catch { /* not running, or an older gateway without the endpoint: probe directly below */ }
+      console.log(`probing ${targets.map((a) => a.label).join(', ')} against ${cfg.upstream} (one 1-token request each)` +
+        (results ? ', through the running gateway, which applies what it learns' : ''));
+      if (!results) results = await Promise.all(targets.map(async (a) => ({ label: a.label, r: await preflightAccount(a, cfg.upstream) })));
       let bad = 0;
       for (const { label, r } of results) {
         const acc = cfg.accounts.find((a) => a.label === label);
         if (!r.ok) bad++;
         console.log(`  ${r.ok ? 'ok  ' : 'FIX '} ${label}${acc?.enabled === false ? ' (DISABLED in pool)' : ''}: ${r.verdict}${r.detail ? ` - ${r.detail}` : ''}`);
+        if (r.reopened) console.log(`       -> its window is open again: back in the pool now (it was parked until ${new Date(r.parkedBefore).toLocaleString()})`);
+        else if (r.parkedUntil) console.log(`       -> still full: parked until ${new Date(r.parkedUntil).toLocaleString()}`);
         if (r.verdict === 'terms-wall') {
           const who = acc?.identity?.email || `the account with org ${(readAccountState()[label]?.org || acc?.identity?.org || '?').slice(0, 8)}…`;
           console.log(`       -> sign in to claude.ai as ${who} and accept the terms, then: cla-gw enable ${label}`);
@@ -521,6 +540,7 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
         const av = availability(s, now);
         return { label: a.label, enabled: a.enabled !== false, pinned: cfg.active === a.label,
                  serving: !!s.activeAt && s.activeAt === maxActive, blocked: av.blocked, readyAt: av.readyAt,
+                 noAccess: standingNoAccess(s),
                  windows: `5h ${win(s.s5h, s.r5h, s.u5h, now)}   7d ${win(s.s7d, s.r7d, s.u7d, now)}`,
                  last: s.lastStatus ? `last response ${s.lastStatus} at ${new Date(s.lastSeen).toLocaleTimeString()}` : 'never served through the gateway' };
       });
@@ -531,7 +551,7 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
         if (json) {
           console.log(JSON.stringify({ serving: serving?.label ?? null, pin: cfg.active ?? null,
             accounts: rows.map((r) => ({ label: r.label, enabled: r.enabled, serving: r.serving,
-              pinned: r.pinned, blocked: r.blocked.map((b) => ({ win: b.win, readyAt: b.readyAt })),
+              pinned: r.pinned, blocked: r.blocked.map((b) => ({ win: b.win, readyAt: b.readyAt })), noAccess: r.noAccess,
               u5h: st[r.label]?.u5h ?? null, u7d: st[r.label]?.u7d ?? null,
               lastStatus: st[r.label]?.lastStatus ?? null })) }));
           return;
@@ -542,7 +562,9 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
             `${r.enabled ? '' : 'DISABLED  '}${r.windows}` +
             (r.blocked.length
               ? `   BLOCKED: ${r.blocked.map((b) => b.win).join('+')} until ${new Date(r.readyAt).toLocaleString()}`
-              : '   not blocked') +
+              : r.noAccess
+                ? `   NO ACCESS: refused ${st[r.label].noAccessStatus} at ${new Date(st[r.label].noAccessAt || st[r.label].lastSeen).toLocaleString()}, not served since`
+                : '   not blocked') +
             `   [${r.last}]`);
         }
         console.log('\n  cla-gw switch <label|number>   pin one (applies on the next request, no restart)');
@@ -564,7 +586,7 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       }
       if (arg === 'next') {
         // Prefer an account that is genuinely open, and among those the one with the most headroom left.
-        const open = rows.filter((r) => r.enabled && !r.blocked.length && r.label !== serving?.label)
+        const open = rows.filter((r) => r.enabled && !r.blocked.length && !r.noAccess && r.label !== serving?.label)
           .sort((x, y) => Math.max(st[x.label]?.u5h ?? 0, st[x.label]?.u7d ?? 0)
                           - Math.max(st[y.label]?.u5h ?? 0, st[y.label]?.u7d ?? 0));
         if (!open.length) {
@@ -583,7 +605,14 @@ pool: ${cfg.accounts.map((a) => a.label).join(', ')}`); process.exitCode = 2; re
       cfg.active = target.label; saveConfig(cfg);
       console.log(`pinned to ${target.label} - applies on the next request of every chat (hot reload, no restart).`);
       console.log(`  evidence for ${target.label}: ${target.last}`);
-      if (target.blocked.length) {
+      if (target.noAccess) {
+        const s = st[target.label] || {};
+        const recheck = s.noAccessUntil > now ? `after ${new Date(s.noAccessUntil).toLocaleTimeString()}` : 'on the next request';
+        console.log(`WARNING: ${target.label} cannot serve right now: upstream refused it with ${s.noAccessStatus || '?'}` +
+          `${s.noAccessCode ? ` (${s.noAccessCode})` : ''} - usually a subscription that lapsed or a payment that is past due ` +
+          '(claude.ai -> Settings -> Billing for that address; signing in again does not fix it). Until it serves, requests ' +
+          `go to an open account; it is re-checked ${recheck}. \`cla-gw switch off\` undoes the pin.`);
+      } else if (target.blocked.length) {
         console.log(`WARNING: ${target.label} is limited now (${target.blocked.map((b) => b.win).join('+')}) ` +
           `and does not reopen until ${new Date(target.readyAt).toLocaleString()}. A pin is honoured, so chats ` +
           'will be refused with that time instead of moved to an account that is open. `cla-gw switch off` undoes it.');

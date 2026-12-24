@@ -65,16 +65,41 @@ function fakeUpstream() {
   });
 }
 
+// The gateway saves a request's state and log line just AFTER the client has its answer (a held stream's final
+// save lands after the reader is done). A fixture written before that save is overwritten by it: the step then
+// runs on the previous step's state (seen: "holdStream:false gives the immediate refusal back - HTTP 200"), and
+// removing the folder under that write failed with ENOTEMPTY. Both hit about 1 run in 8, master included.
+async function gatewayQuiet(quietMs = 400, maxMs = 3000) {
+  const sig = () => ['accounts_state.json', 'gateway.jsonl'].map((n) => {
+    try { const st = fs.statSync(path.join(UPSTREAM_DIR, n)); return `${st.mtimeMs}:${st.size}`; } catch { return '-'; }
+  }).join('|');
+  const end = Date.now() + maxMs;
+  let last = sig(), since = Date.now();
+  while (Date.now() < end && Date.now() - since < quietMs) {
+    await sleep(50);
+    const now = sig();
+    if (now !== last) { last = now; since = Date.now(); }
+  }
+}
+
+// Call after `await gatewayQuiet()`, never with it inside: a fixture's reset epochs (nowSec() + 4) are computed
+// as the arguments, so a wait in here would eat into the very window a step times.
 function writeFixture(state, opts = {}) {
-  const { holdMaxMs = 4000, holdStreamMaxMs, holdStream } = opts;
-  fs.rmSync(TEST_DATA, { recursive: true, force: true });
+  const { holdMaxMs = 4000, holdStreamMaxMs, holdStream, active = null } = opts;
+  // Reset the gateway's files in place rather than removing the folder under it. Config and state are
+  // overwritten below; the log starts empty for this step.
   fs.mkdirSync(UPSTREAM_DIR, { recursive: true });
+  fs.writeFileSync(path.join(UPSTREAM_DIR, 'gateway.jsonl'), '');
+  fs.rmSync(path.join(UPSTREAM_DIR, 'status.json'), { force: true });
   fs.writeFileSync(path.join(UPSTREAM_DIR, 'config.json'), JSON.stringify({
     host: '127.0.0.1', port: GW_PORT, upstream: `http://127.0.0.1:${FAKE_PORT}`,
     secret: SECRET, secretHeader: 'x-gw-secret', swapInferenceOnly: true, holdMaxMs,
     ...(holdStreamMaxMs !== undefined ? { holdStreamMaxMs } : {}),
     ...(holdStream !== undefined ? { holdStream } : {}),
-    active: null,
+    active,
+    // The re-probe timer would ask these parked, never-seen fixture accounts on its own (test_reprobe covers it):
+    // a probe that lands mid-test eats a scripted reply and writes into TEST_DATA while it is being removed.
+    reprobeMs: 0,
     // cli-credential is the one kind resolvable without copying the vault; the fake upstream never
     // checks what it is given.
     accounts: [{ label: 'B', kind: 'cli-credential' }, { label: 'C', kind: 'cli-credential' }],
@@ -112,6 +137,15 @@ function readLog() {
   } catch { return []; }
 }
 
+// The gateway writes a request's log line after the response has reached the client, so a read straight after
+// `call` can come too early (seen as "account undefined" on master too, about 1 run in 8). Wait for the line.
+async function readLogWhen(pred, ms = 2000) {
+  const end = Date.now() + ms;
+  let lines = readLog();
+  while (!pred(lines) && Date.now() < end) { await sleep(50); lines = readLog(); }
+  return lines;
+}
+
 async function main() {
   // ---------------- pure rules first (no sockets) ----------------
   ok(isInferencePath('/v1/messages') && isInferencePath('/v1/messages/count_tokens')
@@ -139,13 +173,14 @@ async function main() {
   let gw = null;
   try {
     // 1. auth: header secret, legacy bearer secret, and a wrong one
+    await gatewayQuiet();
     writeFixture({});
     gw = startGw();
     await sleep(1500);
     script = [{ status: 200, headers: { 'anthropic-ratelimit-unified-status': 'allowed' } }];
     let r = await call('/v1/messages?beta=true', { bearer: null, body: { model: 'claude-opus-5-5', messages: [] } });
     ok(r.status === 200, 'x-gw-secret header authenticates', `HTTP ${r.status}`);
-    const served = readLog().find((l) => l.status === 200 && l.usage);
+    const served = (await readLogWhen((ls) => ls.some((l) => l.status === 200 && l.usage))).find((l) => l.status === 200 && l.usage);
     ok(!!served && served.usage.in === 2 && served.usage.out === 10
        && served.usage.cw === 12019 && served.usage.cr === 15787,
        'token usage is captured off the response the client is already receiving (nested usage object)',
@@ -178,6 +213,7 @@ async function main() {
 
     // 3. quota shim: B looked fine, B refused until +2h, C was already known to reopen in 60s.
     //    The client must be told 60s, because that is when WE can serve it.
+    await gatewayQuiet();
     writeFixture({
       B: {},
       C: { s5h: 'rejected', r5h: nowSec() + 60, unifiedStatus: 'rejected', reset: nowSec() + 60 },
@@ -204,7 +240,7 @@ async function main() {
     ok(toldRetry > 0 && toldRetry <= 62, 'retry-after shortened to match', String(toldRetry));
     ok(r.headers.get('anthropic-ratelimit-unified-5h-status') === 'rejected', 'statuses stay honest (still a limit)',
       String(r.headers.get('anthropic-ratelimit-unified-5h-status')));
-    const logs = readLog();
+    const logs = await readLogWhen((ls) => ls.some((l) => l.event === 'open-alert'));
     ok(logs.some((l) => l.event === 'open-alert' && l.at > Math.floor(Date.now() / 1000)),
        'a reopen alert is scheduled for the epoch the client was told');
     const shimRec = logs.find((l) => l.quotaShim);
@@ -212,6 +248,7 @@ async function main() {
       shimRec ? `via ${shimRec.quotaShim.via}, refusedReadyAt ${new Date(shimRec.quotaShim.refusedReadyAt).toLocaleTimeString()}` : '');
 
     // 4. bounded hold: everyone restricted for ~3s. Hold, then serve. No limit message at all.
+    await gatewayQuiet();
     writeFixture({
       B: { s5h: 'rejected', r5h: nowSec() + 3, unifiedStatus: 'rejected', reset: nowSec() + 3 },
       C: { s5h: 'rejected', r5h: nowSec() + 3, unifiedStatus: 'rejected', reset: nowSec() + 3 },
@@ -230,9 +267,10 @@ async function main() {
     ok(r.status === 200, 'a pool that frees within the hold window serves the request instead of erroring',
       `HTTP ${r.status} after ${waited}ms`);
     ok(waited > 1000, 'it waited for the window instead of replaying instantly', `${waited}ms`);
-    ok(readLog().some((l) => l.event === 'hold'), 'the hold is recorded', `waited ${waited}ms`);
+    ok((await readLogWhen((ls) => ls.some((l) => l.event === 'hold'))).some((l) => l.event === 'hold'), 'the hold is recorded', `waited ${waited}ms`);
 
     // 5. a reset further out than the hold ceiling must NOT be parked forever (cap the wait)
+    await gatewayQuiet();
     writeFixture({
       B: { s5h: 'rejected', r5h: nowSec() + 7200, unifiedStatus: 'rejected', reset: nowSec() + 7200 },
       C: { s5h: 'rejected', r5h: nowSec() + 7200, unifiedStatus: 'rejected', reset: nowSec() + 7200 },
@@ -252,6 +290,7 @@ async function main() {
     // 6. LONG hold: the pool reopens in ~4s - too far for the bounded hold, so the gateway commits
     //    the stream, keeps it alive with ping frames, and forwards when the window opens. This is
     //    what an extension-panel chat (which never arms Claude Code's own wait) depends on.
+    await gatewayQuiet();
     writeFixture({
       B: { s5h: 'rejected', r5h: nowSec() + 4, unifiedStatus: 'rejected', reset: nowSec() + 4 },
       C: { s5h: 'rejected', r5h: nowSec() + 4, unifiedStatus: 'rejected', reset: nowSec() + 4 },
@@ -287,8 +326,9 @@ async function main() {
        'the real answer arrives on the same stream', kinds.join(','));
     const t3 = Date.now() - t2;
     ok(t3 > 3000, 'it waited for the window rather than answering instantly', `${t3}ms`);
-    ok(readLog().some((l) => l.event === 'hold-stream'), 'the long hold is recorded');
+    ok((await readLogWhen((ls) => ls.some((l) => l.event === 'hold-stream'))).some((l) => l.event === 'hold-stream'), 'the long hold is recorded');
     // 7. holdStream:false restores the old behaviour - refuse immediately, let the client decide
+    await gatewayQuiet();
     writeFixture({
       B: { s5h: 'rejected', r5h: nowSec() + 4, unifiedStatus: 'rejected', reset: nowSec() + 4 },
       C: { s5h: 'rejected', r5h: nowSec() + 4, unifiedStatus: 'rejected', reset: nowSec() + 4 },
@@ -305,6 +345,7 @@ async function main() {
 
     // 8. terms wall: an account that has to accept the updated Consumer Terms cannot serve at all.
     //    Routed around and parked, not surfaced as a mysterious 400 in front of every chat.
+    await gatewayQuiet();
     writeFixture({});
     await sleep(900);
     script = [
@@ -314,21 +355,84 @@ async function main() {
     ];
     r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', stream: true, messages: [] } });
     ok(r.status === 200, 'a terms-walled account is routed around, not handed to the client', `HTTP ${r.status}`);
-    ok(readLog().some((l) => l.event === 'consent-required' && l.account === 'B'),
+    ok((await readLogWhen((ls) => ls.some((l) => l.event === 'consent-required' && l.account === 'B'))).some((l) => l.event === 'consent-required' && l.account === 'B'),
        'the terms wall is recorded against the account that hit it');
     const st2 = JSON.parse(fs.readFileSync(path.join(UPSTREAM_DIR, 'accounts_state.json'), 'utf8'));
     ok(st2.B?.consentUntil > Date.now(), 'that account is parked, so selection skips it for a while',
       st2.B?.consentUntil ? `until ${new Date(st2.B.consentUntil).toLocaleTimeString()}` : 'not parked');
-    ok(readLog().filter((l) => l.status === 200).length > 0, 'the mate served the same request');
+    ok((await readLogWhen((ls) => ls.some((l) => l.status === 200))).filter((l) => l.status === 200).length > 0, 'the mate served the same request');
     // and a plain 400 - the client's own problem - must still arrive verbatim, body already read
     script = [{ status: 400, body: '{"type":"error","error":{"type":"invalid_request_error","message":"bad model"}}' }];
     r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
     ok(r.status === 400 && r.text.includes('bad model'), 'an ordinary 400 still reaches the client untouched',
       `${r.status} ${String(r.text).slice(0, 44)}`);
+
+    // 9. no access: an account whose org switched subscription access off (403 oauth_not_allowed_for_organization,
+    //    seen live 11-25 on D) cannot serve at all. Routed around and parked, not handed to every chat. No
+    //    `stream: true` in this section: a streamed 429 can start the long hold.
+    const REAL_403 = '{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}},"request_id":"req_011ChPqigvijdBSNFLwA8Z6E"}';
+    await gatewayQuiet();
+    writeFixture({});
+    await sleep(900);
+    script = [{ status: 403, body: REAL_403 }, { status: 200, headers: { 'anthropic-ratelimit-unified-status': 'allowed' } }];
+    r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
+    ok(r.status === 200, 'a no-access account is routed around: the mate answers the same request', `HTTP ${r.status}`);
+    let log9 = await readLogWhen((ls) => ls.some((l) => l.status === 200 && l.account === 'C'));
+    const ev9 = log9.find((l) => l.event === 'no-access');
+    ok(ev9 && ev9.account === 'B' && ev9.upstreamStatus === 403 && ev9.code === 'oauth_not_allowed_for_organization',
+      'the refusal is logged against the account, with the upstream code', JSON.stringify(ev9));
+    ok(ev9 && String(ev9.body).includes('OAuth authentication is currently not allowed'), 'the log keeps the upstream text');
+    ok(log9.some((l) => l.status === 200 && l.account === 'C'), 'C served it');
+    const st9 = JSON.parse(fs.readFileSync(path.join(UPSTREAM_DIR, 'accounts_state.json'), 'utf8'));
+    ok(st9.B?.noAccessUntil > Date.now(), 'the no-access account is parked', String(st9.B?.noAccessUntil));
+    // the next request goes straight to the mate: no second refusal is paid for
+    script = [{ status: 200, headers: { 'anthropic-ratelimit-unified-status': 'allowed' } }];
+    r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
+    const served9 = log9.filter((l) => l.status).length;
+    log9 = await readLogWhen((ls) => ls.filter((l) => l.status).length > served9);
+    const last9 = log9.filter((l) => l.status).pop();
+    ok(r.status === 200 && log9.filter((l) => l.event === 'no-access').length === 1 && last9?.account === 'C',
+      'while parked it is skipped, not retried first', `HTTP ${r.status}, last account ${last9?.account}`);
+
+    // every account refuses: the client gets the upstream refusal verbatim, not a 503 "no accounts enabled"
+    await gatewayQuiet();
+    writeFixture({});
+    await sleep(900);
+    script = [{ status: 403, body: REAL_403 }, { status: 403, body: REAL_403 }];
+    r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
+    ok(r.status === 403 && r.text.includes('oauth_not_allowed_for_organization') && !!r.headers.get('x-gw-no-access'),
+      'when every account refuses, the real refusal reaches the client untouched', `${r.status} ${String(r.text).slice(0, 60)}`);
+
+    // quota on one account, no access on the other: the 429 (with its reopen time) is the honest answer
+    await gatewayQuiet();
+    writeFixture({});
+    await sleep(900);
+    script = [
+      { status: 429, headers: { 'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-5h-status': 'rejected',
+        'anthropic-ratelimit-unified-5h-reset': String(nowSec() + 3600), 'retry-after': '3600' },
+        body: JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Rate limit exceeded' } }) },
+      { status: 403, body: REAL_403 },
+    ];
+    r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
+    ok(r.status === 429 && r.text.includes('rate_limit_error'),
+      'quota refusal + no-access mate: the client gets the 429, not the 403', `${r.status} ${String(r.text).slice(0, 60)}`);
+
+    // pinned to an account that is parked for no access (11-28..30: B past due, pinned, 1,391 refusals): the
+    // request goes straight to the mate - the dead pin is not asked first on every request
+    await gatewayQuiet();
+    writeFixture({ B: { noAccessUntil: Date.now() + 30 * 60_000, noAccessStatus: 403 } }, { active: 'B' });
+    await sleep(900);
+    seen.length = 0;
+    script = [{ status: 200, headers: { 'anthropic-ratelimit-unified-status': 'allowed' } }];
+    r = await call('/v1/messages?beta=true', { body: { model: 'claude-opus-5-5', messages: [] } });
+    const log10 = await readLogWhen((ls) => ls.some((l) => l.status));
+    ok(r.status === 200 && seen.length === 1 && !log10.some((l) => l.event === 'no-access') && log10.filter((l) => l.status).pop()?.account === 'C',
+      'a pinned account parked for no access is not asked first: one upstream call, served by the mate',
+      `HTTP ${r.status}, upstream calls ${seen.length}, account ${log10.filter((l) => l.status).pop()?.account}`);
   } finally {
     if (gw) try { gw.kill(); } catch {}
     fake.close();
-    fs.rmSync(TEST_DATA, { recursive: true, force: true });
+    fs.rmSync(TEST_DATA, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 
   console.log(`\n${fail ? `${fail} FAILED, ` : ''}${pass} passed`);

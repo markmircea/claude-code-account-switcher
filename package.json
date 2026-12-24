@@ -13,7 +13,7 @@
   "scripts": {
     "start": "node src/cli.mjs start",
     "status": "node src/cli.mjs status",
-    "test": "node src/test_selection.mjs && node src/test_routing_rules.mjs && node src/test_costing.mjs && node src/test_config_safety.mjs && node src/test_quota_surface.mjs && node src/test_statusbar.mjs && node src/test_sticky.mjs && node src/test_switch_cli.mjs && node src/test_settings.mjs && node src/test_vsix.mjs && node src/test_package.mjs && node src/test_port_conflict.mjs",
+    "test": "node src/test_selection.mjs && node src/test_routing_rules.mjs && node src/test_costing.mjs && node src/test_config_safety.mjs && node src/test_quota_surface.mjs && node src/test_statusbar.mjs && node src/test_sticky.mjs && node src/test_reprobe.mjs && node src/test_switch_cli.mjs && node src/test_settings.mjs && node src/test_vsix.mjs && node src/test_package.mjs && node src/test_port_conflict.mjs",
     "smoke": "node src/smoke.mjs"
   },
   "engines": { "node": ">=20" }

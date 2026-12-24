@@ -16,7 +16,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRATCH = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-gw-sticky-'));
 process.env.LOCALAPPDATA = SCRATCH; // config.mjs derives DATA_DIR from this at import time
 process.env.CLAUDE_GW_NO_NOTIFY = '1';
-const { DATA_DIR, CONFIG_PATH, ACCOUNT_STATE_PATH, LOG_PATH } = await import('./config.mjs');
+const { DATA_DIR, CONFIG_PATH, ACCOUNT_STATE_PATH, LOG_PATH, STATUS_PATH } = await import('./config.mjs');
 const { vaultPut } = await import('./vault.mjs');
 
 let fail = 0;
@@ -61,11 +61,13 @@ function cleanup() {
 }
 const watchdog = setTimeout(() => { console.log('WATCHDOG: no finish in 40s'); cleanup(); process.exit(1); }, 40000);
 
-async function send(model = 'claude-haiku-4-5') {
+async function send(model = 'claude-haiku-4-5', session = null) {
   hits = [];
+  const headers = { authorization: `Bearer ${SECRET}`, 'content-type': 'application/json', 'anthropic-version': '2023-06-01' };
+  if (session) headers['x-claude-code-session-id'] = session;
   const r = await fetch(`http://127.0.0.1:${GW_PORT}/v1/messages`, {
     method: 'POST',
-    headers: { authorization: `Bearer ${SECRET}`, 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+    headers,
     body: JSON.stringify({ model, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }),
   });
   const j = await r.json().catch(() => ({}));
@@ -83,6 +85,7 @@ try {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(CONFIG_PATH, JSON.stringify({
     host: '127.0.0.1', port: GW_PORT, upstream: `http://127.0.0.1:${UP_PORT}`, secret: SECRET, active: null,
+    reprobeMs: 0, // no background probes: every upstream call here is one the test made (test_reprobe covers them)
     accounts: [
       { label: 'A', kind: 'vault', vaultRef: 'A', enabled: true },
       { label: 'B', kind: 'vault', vaultRef: 'B', enabled: true },
@@ -139,6 +142,25 @@ try {
   plan.B = healthy(0.98);
   r = await send('claude-sonnet-4-5'); // haiku is model-gated on B for a while after step 5
   ok('the next request is back on B', r.hits === 'B', r.hits);
+
+  // 6. Which conversation is published to status.json, and in what order. The per-conversation badge is a
+  // lookup by x-claude-code-session-id, so a chat that has been running all day must still be listed after
+  // dozens of short-lived sessions arrive. It was not: Map.set does not move an existing key, so the map
+  // was in FIRST-SEEN order and the published slice kept the newest N — a live report on 12-01 showed the
+  // badge falling back to the pin (`gw->B`) for a chat the pool was actually serving on C.
+  const LONG = 'long-lived-conversation';
+  plan = { A: healthy(0.1), B: healthy(0.1) };
+  await send('claude-haiku-4-5', LONG);
+  for (let i = 0; i < 35; i++) await send('claude-haiku-4-5', `throwaway-${i}`);
+  await sleep(400); // status.json writes are throttled to one per 250 ms
+  const published = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')).sessions.map(([id]) => id);
+  ok('a long-running conversation is still published after 35 new sessions arrive',
+     published.includes(LONG), `${published.length} published, ${published.includes(LONG) ? 'long-lived present' : 'long-lived MISSING'}`);
+  await send('claude-haiku-4-5', LONG);
+  await sleep(400);
+  const again = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')).sessions.map(([id]) => id);
+  ok('serving it again refreshes its position (recency, not first-seen order)',
+     again[again.length - 1] === LONG, `last=${again[again.length - 1]}`);
 } catch (e) {
   ok('test ran to completion', false, e.message);
 } finally {

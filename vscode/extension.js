@@ -48,7 +48,15 @@ function blockedUntil(s, now) {
   if (s.s7d === 'rejected' && s.r7d * 1000 > now) until = Math.max(until, s.r7d * 1000);
   if (s.blockedUntil > now) until = Math.max(until, s.blockedUntil);
   if (s.consentUntil > now) until = Math.max(until, s.consentUntil);
+  if (noAccess(s, now)) return Infinity;
   return until;
+}
+
+// No access: the account's last answer was an account-level refusal (a lapsed subscription, a payment past due, an
+// org that switched subscription access off) and nothing has served since - the gateway deletes these fields on a
+// 200. Its park end is only a re-check, so it gets no clock: waiting does not fix it.
+function noAccess(s, now) {
+  return s.noAccessUntil > now || !!s.noAccessStatus;
 }
 
 // A window that has reset since the account last served: its real usage is unknown, not the old figure.
@@ -75,6 +83,7 @@ const money = (v) => (v == null ? '?' : v === 0 ? '$0.00' : v >= 1 ? `$${v.toFix
 function poolOpening(pool, st, now) {
   let best = null;
   for (const l of pool) {
+    if (noAccess(st(l), now)) continue; // its park end is a re-check, not a reopening
     const u = blockedUntil(st(l), now);
     if (u > now && (!best || u < best.readyAt)) best = { label: l, readyAt: u };
   }
@@ -108,11 +117,16 @@ function render(cfg, state, status, up, now = Date.now()) {
   const poolLabels = cfg.accounts.filter((a) => a.enabled !== false).map((a) => a.label);
   const st = (label) => (state && state[label]) || {};
   const email = (label) => (cfg.accounts.find((a) => a.label === label) || {}).identity?.email || '';
-  // Same rule as pickAccount: a pin wins, else the sticky account (latest activeAt).
-  const current = cfg.active || poolLabels.filter((l) => st(l).activeAt).sort((x, y) => st(y).activeAt - st(x).activeAt)[0] || null;
+  // Same rule as pickAccount: a pin wins, else the sticky account (latest activeAt). A pinned account that cannot
+  // serve at all does not win: the gateway routes past it, so the account answering is the sticky one. (11-30: the
+  // bar led with a past-due B and marked nothing as serving, while C answered every request.)
+  const walled = (l) => noAccess(st(l), now) || st(l).consentUntil > now;
+  const sticky = poolLabels.filter((l) => st(l).activeAt && !walled(l)).sort((x, y) => st(y).activeAt - st(x).activeAt)[0] || null;
+  const current = (cfg.active && !walled(cfg.active) ? cfg.active : null) || sticky;
   const open = poolOpening(poolLabels, st, now);
   const cost = (status && status.cost) || null;
   const terms = poolLabels.filter((l) => st(l).consentUntil > now);
+  const noAcc = poolLabels.filter((l) => noAccess(st(l), now));
 
   // --- the bar itself: EVERY account, always. The whole point of the gateway is that the pool, not
   // one account, decides whether a chat can run; a bar that names only the serving account makes you
@@ -130,8 +144,9 @@ function render(cfg, state, status, up, now = Date.now()) {
     // The check means "this one is answering right now", so it is withheld when the sticky/pinned
     // account is itself blocked - a check next to a ⛔ reads as a contradiction. Blocked cells stay
     // exactly as they were; standby cells carry no mark.
-    const mark = (l === current && !(s.consentUntil > now) && b <= now) ? '$(check) ' : '';
+    const mark = (l === current && !walled(l) && b <= now) ? '$(check) ' : '';
     if (s.consentUntil > now) return `${mark}${l} ⚠terms`;
+    if (noAccess(s, now)) return `${l} ⚠no access`;
     if (b > now) return `${mark}${l} ⛔${clock(b)}`;
     return `${mark}${l} ${pct(s.u5h, s.r5h, now)}/${pct(s.u7d, s.r7d, now)}`;
   };
@@ -155,7 +170,9 @@ function render(cfg, state, status, up, now = Date.now()) {
   const rows = (current ? [current, ...poolLabels.filter((l) => l !== current)] : poolLabels).map((l) => {
     const s = st(l);
     const until = blockedUntil(s, now);
-    const stuck = s.consentUntil > now ? 'needs terms accepted' : (s.blockedUntil && s.blockedUntil > now && !s.r5h ? 'parked (no window info)' : null);
+    const stuck = s.consentUntil > now ? 'needs terms accepted'
+      : noAccess(s, now) ? `no access: refused ${s.noAccessStatus || ''}${s.noAccessCode ? ` (${s.noAccessCode})` : ''} — subscription lapsed or payment past due`
+      : (s.blockedUntil && s.blockedUntil > now && !s.r5h ? 'parked (no window info)' : null);
     const status = stuck || (until > now ? `blocked until ${when(until)}` : l === current ? '✅ serving' : 'standby');
     const seen = s.lastSeen ? `${Math.round((now - s.lastSeen) / 60000)} min ago` : 'never';
     return `| **${l}** | ${email(l) || '—'} | ${status} | ${pct(s.u5h, s.r5h, now)} | ${pct(s.u7d, s.r7d, now)} | ${s.r7d ? when(s.r7d * 1000) : '?'} | ${seen} |`;
@@ -213,10 +230,13 @@ function render(cfg, state, status, up, now = Date.now()) {
   }
   if (open) lines.push(`Pool reopens: **${open.label} at ${when(open.readyAt)}**. A chat that stopped at the limit needs one \`continue\` then; the gateway pops the same message when it happens.`, '');
   if (terms.length) lines.push(`**${terms.join(', ')} cannot serve at all** until someone signs into claude.ai as that address and accepts the updated Consumer Terms. Waiting does not fix it.`, '');
+  if (noAcc.length) lines.push(`**${noAcc.join(', ')} cannot serve**: the last answer was a refusal, usually a subscription that lapsed or a payment that is past due. Fix it at claude.ai → Settings → Billing for that address; signing in again does not help. Chats go to the other accounts meanwhile.`, '');
   if (off.length) lines.push(`Out of rotation: ${off.join(', ')}.`, '');
   lines.push('Click for `cla-gw health` in a terminal.');
 
-  const alarm = !!open && poolLabels.every((l) => blockedUntil(st(l), now) > now);
+  // Nothing can serve. Not `!!open &&`: when every account is a hard wall there is no opening, and that is the
+  // worst case, not a quiet one.
+  const alarm = poolLabels.length > 0 && poolLabels.every((l) => blockedUntil(st(l), now) > now);
   return { text, tooltip: lines.join('\n'), alarm: alarm || terms.length > 0 };
 }
 

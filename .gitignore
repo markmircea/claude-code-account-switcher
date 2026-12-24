@@ -7,3 +7,9 @@ node_modules/
 
 # built extension packages: rebuild with `python vscode/pack.py`
 vscode/*.vsix
+
+# private working notes and browser-automation leftovers: kept on disk, never published
+HANDOFF.md
+COSTING-PLAN.md
+.playwright-mcp/
+/gmx-step*.png

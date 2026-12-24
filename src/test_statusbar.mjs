@@ -120,6 +120,26 @@ ok('alarm stays on when the whole pool is walled', ext._render(cfg,
   { B: { ...state.B, consentUntil: NOW + HOUR }, C: state.C, D: { ...state.D, s5h: 'rejected', r5h: (NOW + HOUR) / 1000 } },
   status, true, NOW).alarm === true);
 
+// An account whose org switched subscription access off (403 oauth_not_allowed_for_organization, seen live 11-25
+// on D) is not a quota window: no clock, no stale usage, and the hover says why.
+const noAcc = ext._render(cfg, { ...state, D: { ...state.D, noAccessUntil: NOW + HOUR, noAccessStatus: 403 } }, status, true, NOW);
+ok('a no-access account says so, not a clock or its old usage', /D ⚠no access/.test(noAcc.text), noAcc.text);
+ok('hover explains the no-access account', /no access: refused 403/.test(noAcc.tooltip), noAcc.tooltip);
+ok('hover says how to fix it, and that signing in again does not', /Settings → Billing/.test(noAcc.tooltip) && /signing in again does not help/.test(noAcc.tooltip));
+
+// 11-30: B (pinned) was past due, so every request went to C - yet the bar led with B and marked nothing as serving.
+// A pinned account that cannot serve is not "current": the account actually answering gets the check.
+const pinDead = ext._render({ ...cfg, active: 'B' },
+  { B: { ...state.B, s5h: 'allowed', noAccessUntil: NOW + HOUR, noAccessStatus: 403, activeAt: NOW - 9 * HOUR },
+    C: { ...state.C, consentUntil: 0, activeAt: NOW - 1000 }, D: { ...state.D, activeAt: NOW - 5 * HOUR } }, status, true, NOW);
+ok('a dead pin: the account actually answering gets the check', /\$\(check\) C/.test(pinDead.text) && !/\$\(check\) B/.test(pinDead.text), pinDead.text);
+ok('and the hover marks it serving', /\*\*C\*\* \|[^\n]*✅ serving/.test(pinDead.tooltip), pinDead.tooltip.split('\n').slice(4, 7).join(' / '));
+// D refused, then its 30-min park lapsed: still not a "standby" - nothing has served on it since.
+const lapsed = ext._render(cfg, { ...state, D: { ...state.D, noAccessUntil: NOW - 60_000, noAccessStatus: 403 } }, status, true, NOW);
+ok('a refusal whose park lapsed still reads as no access, not standby', /D ⚠no access/.test(lapsed.text), lapsed.text);
+ok('every account unable to serve raises the alarm even with no opening time', ext._render(cfg,
+  { B: { noAccessStatus: 403 }, C: { noAccessStatus: 403 }, D: { noAccessStatus: 402 } }, status, true, NOW).alarm === true);
+
 // Degenerate pools must not render an empty or misleading bar.
 const oneAcct = { ...cfg, accounts: [{ label: 'D', kind: 'vault' }] };
 ok('single-account pool still names it', /gw: \$\(check\) D/.test(ext._render(oneAcct, { D: state.D }, status, true, NOW).text));
@@ -199,6 +219,43 @@ ok('and it says where the pool actually is', /pool is on D/.test(badgeBad), badg
 ok('a served conversation gets no failure note', !/last reply/.test(askStatusline('goodchat')));
 ok('a conversation the gateway has not served is marked as inferred', /gw→~D/.test(askStatusline('never-seen')));
 ok('a stale status.json says idle rather than an account', /gw: idle/.test(askStatusline('badchat', SNOW - 10 * 60_000)));
+
+// A PIN THE POOL IS NOT HONOURING must not become the badge. Reported live 12-01: the bar read `gw→B`
+// while the gateway's own log said `staying on "C" (sticky)` - pickAccount had routed around the pin
+// (it was 429, then excluded by the replay), and the unobserved-session fallback asked the pin first.
+// The fallback order is now sticky -> pin, and a disagreement is said out loud.
+const askPinned = (pin, over = {}) => {
+  const base = JSON.parse(statusFixture(Date.now()));
+  base.pin = pin;
+  base.accounts.C.activeAt = Date.now();     // C is what actually served most recently
+  fs.writeFileSync(path.join(sdir, 'status.json'), JSON.stringify({ ...base, ...over }));
+  return execFileSync(process.execPath, ['src/statusline.mjs'], {
+    input: JSON.stringify({ session_id: 'never-seen' }),
+    env: { ...process.env, CLAUDE_GW_DATA_DIR: path.resolve(sdir) },
+  }).toString().trim();
+};
+const pinnedAway = askPinned('B');
+ok('an unobserved chat on a pin the pool is routing around names the serving account, not the pin',
+  /gw→~C/.test(pinnedAway) && !/gw→~B/.test(pinnedAway), pinnedAway);
+ok('and it says the pin is not serving, so the disagreement is visible', /pin:B not serving/.test(pinnedAway), pinnedAway);
+ok('a disabled pin is reported as off, not as the account in use',
+  /pin:B off/.test(askPinned('B', { disabled: ['B'] })), askPinned('B', { disabled: ['B'] }));
+const honored = askStatusline('never-seen');
+ok('a chat whose account IS the pin gets no disagreement note', !/pin:/.test(honored), honored);
+
+// A no-access park end is a re-check, not a reopening: the badge must never promise it as "opens HH:MM".
+const badgeWith = (accounts) => {
+  fs.writeFileSync(path.join(sdir, 'status.json'), JSON.stringify({ ts: Date.now(), pin: null, pool: Object.keys(accounts),
+    disabled: [], requests: 1, errors: 0, accounts, sessions: [] }));
+  return execFileSync(process.execPath, ['src/statusline.mjs'], {
+    input: JSON.stringify({ session_id: 'x' }), env: { ...process.env, CLAUDE_GW_DATA_DIR: path.resolve(sdir) },
+  }).toString().trim();
+};
+const noneCan = badgeWith({ B: { noAccessUntil: SNOW + 1800_000, activeAt: SNOW }, C: { noAccessUntil: SNOW + 1800_000, activeAt: SNOW - 1000 } });
+ok('no account with access: the badge says none can serve, with no opening time', /no account can serve/.test(noneCan) && !/opens/.test(noneCan), noneCan);
+const quotaOpens = badgeWith({ B: { noAccessUntil: SNOW + 600_000, activeAt: SNOW },
+  C: { s5h: 'rejected', r5h: Math.floor(SNOW / 1000) + 7200, activeAt: SNOW - 1000 } });
+ok('no access + quota: the opening named is the quota account, not the no-access one', /all full, C opens/.test(quotaOpens), quotaOpens);
 
 console.log(fail ? `\n${fail} FAILED` : '\nstatus bar shows the whole pool');
 process.exit(fail ? 1 : 0);

@@ -96,6 +96,8 @@ function parse(raw) {
   // Park only waits short enough to actually deliver; longer ones must fail fast with an honest
   // countdown so the client can arm.
   if (cfg.holdStreamMaxMs === undefined) cfg.holdStreamMaxMs = 600_000;
+  // How often an account parked on a full window is asked again (see reprobeDue); 0 turns it off.
+  if (cfg.reprobeMs === undefined) cfg.reprobeMs = REPROBE_DEFAULT_MS;
   for (const a of cfg.accounts) {
     if (!a.label || !a.kind) throw new Error('each account needs {label, kind}');
     if (a.enabled === undefined) a.enabled = true;
@@ -175,6 +177,42 @@ export function markConsentRequired(s, now = Date.now(), ms = CONSENT_PARK_MS) {
   return s;
 }
 
+// An account that cannot serve at all, for a reason that is neither quota nor the client's request:
+//   401 - the token is dead (revoked, expired). The gateway swapped it in, so it is never the client's.
+//   402 - payment lapsed (seen on A: "credit balance is too low").
+//   403 - the org switched subscription access off. Seen on B (10-23) and D (11-25):
+//         permission_error `oauth_not_allowed_for_organization`, which Claude Code shows as
+//         "Your organization has disabled Claude subscription access".
+// Another account can answer the same request, and nothing has been streamed yet, so the gateway moves on.
+// The account is parked only when the refusal is about the ACCOUNT: a 403 that names a model is about that
+// model, and parking the whole account for it would knock out the traffic it can still serve.
+export const NO_ACCESS_PARK_MS = 30 * 60_000;
+export const AUTH_PARK_MS = 5 * 60_000;   // a cli-credential token can be refreshed underneath us
+export function accountRefusal(status, text) {
+  if (status !== 401 && status !== 402 && status !== 403) return null;
+  let code = null;
+  try { const e = JSON.parse(String(text || '')).error; code = e?.details?.error_code || e?.type || null; } catch { /* not JSON */ }
+  const park = !(status === 403 && /\bmodel\b/i.test(String(text || '')));
+  return { status, code, park, ms: status === 401 ? AUTH_PARK_MS : NO_ACCESS_PARK_MS };
+}
+export function markNoAccess(s, refusal, now = Date.now()) {
+  s.noAccessUntil = now + refusal.ms;
+  s.noAccessStatus = refusal.status;
+  s.noAccessCode = refusal.code;
+  s.noAccessAt = now;
+  return s;
+}
+// The account's last answer was such a refusal and nothing has served since (a 200 deletes these fields). Routing
+// re-checks it once its park ends; the displays and `switch next` must not call it open in between - D read as a
+// "standby" for days on 11-30 while it had refused every request since 11-25.
+export function standingNoAccess(s) {
+  return !!(s && s.noAccessStatus);
+}
+// Windows that waiting does not fix: a human has to accept terms, or switch access back on. They block
+// selection like any window, but their park end is only the next re-probe, not a reopening - so they must
+// never be offered to a client as the time the pool reopens.
+export const HARD_WALLS = new Set(['terms', 'no-access']);
+
 export function availability(s, now = Date.now()) {
   if (!s) return { blocked: [], readyAt: 0 };
   const blocked = [];
@@ -185,12 +223,36 @@ export function availability(s, now = Date.now()) {
   // account cannot serve at all until a human clicks. It gets its own window name so the pool routes
   // around it and the status line can say what to do instead of showing a phantom quota window.
   if (s.consentUntil && s.consentUntil > now) blocked.push({ win: 'terms', readyAt: s.consentUntil });
+  if (s.noAccessUntil && s.noAccessUntil > now) blocked.push({ win: 'no-access', readyAt: s.noAccessUntil });
   // A headerless 429 gives no window and no epoch; it parks briefly under the legacy field.
   if (s.blockedUntil && s.blockedUntil > now && !blocked.some((b) => b.win === 'blip')) {
     if (s.parkReason === 'unspecified-429') blocked.push({ win: 'blip', readyAt: s.blockedUntil });
     else if (!blocked.length) blocked.push({ win: s.claim || 'unknown', readyAt: s.blockedUntil });
   }
   return { blocked, readyAt: blocked.reduce((m, b) => Math.max(m, b.readyAt), 0) };
+}
+
+// A full-window 429 parks the account to that window's reset epoch, and no traffic goes to it before then, so
+// nothing could show that the window moved. It can: on 12-23 a weekly window was reset early from the claude.ai
+// portal and the gateway kept the account parked until the old reset days later. Only a response carries the
+// new numbers, so an account parked on quota is asked again (one 1-token completion) every `reprobeMs`.
+export const REPROBE_DEFAULT_MS = 15 * 60_000;
+
+// When the account's QUOTA park ends, or 0 if it is not parked on quota. Terms and no-access walls have their
+// own re-check, and a blip clears within minutes, so neither counts.
+export function quotaParkedUntil(s, now = Date.now()) {
+  const { blocked } = availability(s, now);
+  if (blocked.some((b) => HARD_WALLS.has(b.win))) return 0;
+  return blocked.filter((b) => b.win !== 'blip').reduce((m, b) => Math.max(m, b.readyAt), 0);
+}
+
+export function reprobeDue(s, everyMs, now = Date.now()) {
+  if (!everyMs || !s) return false;
+  const until = quotaParkedUntil(s, now);
+  // A park that ends before the next check reopens by itself; asking first would only spend a token early.
+  if (!until || until - now <= everyMs) return false;
+  // "Heard from" covers real traffic (lastSeen) and earlier probes, including ones that got no answer.
+  return now - Math.max(s.lastSeen || 0, s.reprobeAt || 0) >= everyMs;
 }
 
 // A 429 verdict must come from THIS response's headers. Reading the merged per-account state instead
@@ -274,22 +336,41 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
   };
 
   const pinnedLabel = cfg.active || null;
+  // One string used to cover three different facts ("disabled or unknown"), and on 12-01 it stated a false
+  // one while the gateway was switching accounts: B was enabled and in the pool, it had just 429-refused
+  // this very request and been excluded for the replay. Name which of the three it actually is.
+  const pinWhyOf = () => {
+    const configured = cfg.accounts.find((a) => a.label === pinnedLabel);
+    if (!configured) return `pinned account "${pinnedLabel}" is not in the pool`;
+    if (configured.enabled === false) return `pinned account "${pinnedLabel}" is disabled`;
+    return `pinned account "${pinnedLabel}" refused this request, so it is skipped for this replay`;
+  };
+  let pinWhy = pinnedLabel ? pinWhyOf() : '';
   if (pinnedLabel) {
     const pinned = enabled.find((a) => a.label === pinnedLabel);
     if (pinned) {
       const av = availOf(pinned);
-      if (av.blocked.length) {
-        return { account: pinned, reason: 'pinned-blocked', blocked: av.blocked,
-                 warning: `pinned "${pinned.label}" is limited by ${av.blocked.map((b) => b.win).join('+')}; ` +
-                          `usable again ${new Date(av.readyAt).toLocaleString()}` };
+      const wall = av.blocked.find((b) => HARD_WALLS.has(b.win));
+      if (wall) {
+        // A pin is honoured through a quota window (the refusal carries a reopen time worth waiting for), but an
+        // account that cannot serve at all only answers every request with the same refusal before the gateway
+        // moves it on. Live 11-28..30: B, past due, refused 1,391 pinned requests that way. Route by the pool
+        // rules while it is parked; the first request after the park ends re-checks it.
+        pinWhy = `pinned "${pinned.label}" cannot serve (${wall.win}); re-checked after ${new Date(av.readyAt).toLocaleTimeString()}`;
+      } else {
+        if (av.blocked.length) {
+          return { account: pinned, reason: 'pinned-blocked', blocked: av.blocked,
+                   warning: `pinned "${pinned.label}" is limited by ${av.blocked.map((b) => b.win).join('+')}; ` +
+                            `usable again ${new Date(av.readyAt).toLocaleString()}` };
+        }
+        const gate = model ? modelGateOf(state[pinned.label], model, now) : 0;
+        if (gate) {
+          // The user asked for this account by name, so honour it - but say what is about to happen.
+          return { account: pinned, reason: 'pinned-model-gated',
+                   warning: `"${pinned.label}" is gated for ${model} until ${new Date(gate).toLocaleString()}` };
+        }
+        return { account: pinned, reason: 'pinned' };
       }
-      const gate = model ? modelGateOf(state[pinned.label], model, now) : 0;
-      if (gate) {
-        // The user asked for this account by name, so honour it - but say what is about to happen.
-        return { account: pinned, reason: 'pinned-model-gated',
-                 warning: `"${pinned.label}" is gated for ${model} until ${new Date(gate).toLocaleString()}` };
-      }
-      return { account: pinned, reason: 'pinned' };
     }
     // The pin names a disabled or unknown account. This used to return `enabled[0]` — a label chosen by
     // config ORDER, which ignored every parked window, ignored stickiness (throwing away that account's
@@ -299,13 +380,15 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
 
   const free = enabled.filter((a) => !availOf(a).blocked.length);
   if (free.length === 0) {
-    // Everything is restricted: hand back whoever reactivates SOONEST (your rule), and say when.
-    const soonest = enabled.slice().sort((x, y) => availOf(x).readyAt - availOf(y).readyAt)[0];
+    // Everything is restricted: hand back whoever reactivates SOONEST (your rule), and say when. A hard wall's
+    // park end is only a re-check, so a quota window that really reopens goes first.
+    const reopensAt = (a) => { const av = availOf(a); return av.blocked.some((b) => HARD_WALLS.has(b.win)) ? Infinity : av.readyAt; };
+    const soonest = enabled.slice().sort((x, y) => reopensAt(x) - reopensAt(y))[0];
     const av = availOf(soonest);
     const why = `all accounts restricted; ${soonest.label} reactivates soonest ` +
       `(${av.blocked.map((b) => b.win).join('+')} clears ${new Date(av.readyAt).toLocaleString()})`;
     return { account: soonest, reason: 'all-restricted-soonest-reactivation', blocked: av.blocked,
-             warning: pinnedLabel ? `pinned account "${pinnedLabel}" is disabled or unknown; ` + why : why };
+             warning: pinnedLabel ? `${pinWhy}; ` + why : why };
   }
 
   // Sticky: stay on the account in use until a full 5h or weekly window blocks it. Usage alone never
@@ -318,7 +401,7 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
   if (current && free.includes(current) && !gated(current)) {
     if (pinnedLabel) {
       return { account: current, reason: 'pin-unavailable',
-               warning: `pinned account "${pinnedLabel}" is disabled or unknown; staying on "${current.label}" (sticky)` };
+               warning: `${pinWhy}; staying on "${current.label}" (sticky)` };
     }
     return { account: current, reason: 'sticky' };
   }
@@ -336,8 +419,7 @@ export function pickAccount(cfg, state = {}, exclude = new Set(), model = null) 
     pressure(x) - pressure(y) || ((state[x.label]?.requests || 0) - (state[y.label]?.requests || 0)));
   const out = { account: ranked[0], reason: pinnedLabel ? 'pin-unavailable' : reason };
   if (pinnedLabel) {
-    out.warning = `pinned account "${pinnedLabel}" is disabled or unknown; the pool rule chose `
-      + `"${ranked[0].label}" (${out.reason})`;
+    out.warning = `${pinWhy}; the pool rule chose "${ranked[0].label}" (${out.reason})`;
   }
   if (!candidates.length && model) {
     out.warning = `every account is gated for ${model} right now; trying ${ranked[0].label} anyway`;
@@ -353,6 +435,7 @@ export function poolOpening(cfg, state = {}, now = Date.now()) {
   let best = null;
   for (const a of enabled) {
     const av = availability(state[a.label], now);
+    if (av.blocked.some((b) => HARD_WALLS.has(b.win))) continue; // its park end is a re-probe, not an opening
     const readyAt = Math.max(av.readyAt, now); // unblocked => ready now
     if (!best || readyAt < best.readyAt) best = { label: a.label, readyAt, blocked: av.blocked };
   }
@@ -366,6 +449,7 @@ export function poolReopening(cfg, state = {}, now = Date.now()) {
   let best = null;
   for (const a of pool(cfg)) {
     const av = availability(state[a.label], now);
+    if (av.blocked.some((b) => HARD_WALLS.has(b.win))) continue;
     if (av.blocked.length && av.readyAt > now && (!best || av.readyAt < best.readyAt)) {
       best = { label: a.label, readyAt: av.readyAt };
     }
